@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 )
 
 // Version is the protocol version, carried in every message's envelope.
@@ -65,8 +66,21 @@ type HelloReply struct {
 // Requests after the handshake.
 const (
 	TypeSessionList = "session.list" // reply payload: SessionList
+	TypeSessionNew  = "session.new"  // payload SessionNew, reply SessionNewReply; the connection is then attached
 	TypeServerKill  = "server.kill"  // empty reply, then the server shuts down
 	CodeUnknownType = "unknown_type"
+	CodeBadRequest  = "bad_request" // the request is malformed or invalid
+	CodeFailed      = "failed"      // a valid request that couldn't be carried out
+)
+
+// Events: messages without a request ID, which get no reply. An attached
+// client is one whose session.new succeeded (CLAUDE.md §6.8).
+const (
+	TypePaneScreen    = "pane.screen"    // server → attached client: Screen
+	TypeSessionClosed = "session.closed" // server → attached client: its session ended; no payload
+	TypeInputKey      = "input.key"      // attached client → server: Key
+	TypeInputPaste    = "input.paste"    // attached client → server: Paste
+	TypeClientResize  = "client.resize"  // attached client → server: Size
 )
 
 // SessionList is the payload of a session.list reply.
@@ -76,7 +90,43 @@ type SessionList struct {
 
 // SessionInfo describes one session; it gains fields as sessions do.
 type SessionInfo struct {
+	Name     string    `json:"name"`
+	Created  time.Time `json:"created"`
+	Attached int       `json:"attached"` // clients attached
+}
+
+// SessionNew is the payload of a session.new request.
+type SessionNew struct {
+	Name string   `json:"name,omitempty"` // empty: the server picks one
+	Dir  string   `json:"dir"`            // absolute
+	Cols int      `json:"cols"`
+	Rows int      `json:"rows"`
+	Env  []string `json:"env"` // the client's environment, for the session's shell
+}
+
+// SessionNewReply is the payload of a successful session.new reply.
+type SessionNewReply struct {
 	Name string `json:"name"`
+}
+
+// Key is a key press. Code and Mod are ultraviolet's values (the key events
+// of both Bubble Tea v2 and x/vt), pinned by internal/term's tests: a library
+// upgrade that moves them is a protocol change.
+type Key struct {
+	Code rune   `json:"code"`
+	Text string `json:"text,omitempty"` // what the key types, if anything
+	Mod  uint16 `json:"mod,omitempty"`
+}
+
+// Paste is the payload of input.paste.
+type Paste struct {
+	Text string `json:"text"`
+}
+
+// Size is the payload of client.resize: the client's terminal size.
+type Size struct {
+	Cols int `json:"cols"`
+	Rows int `json:"rows"`
 }
 
 // Write sends m as one frame, in a single w.Write call.
