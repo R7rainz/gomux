@@ -87,11 +87,12 @@ func (p *Pane) drainReplies() {
 }
 
 // SendKey types a key, encoded for the modes the program has turned on
-// (application cursor keys, for example). After Done it does nothing.
-func (p *Pane) SendKey(k vt.KeyPressEvent) {
+// (application cursor keys, for example) as a legacy terminal would send it
+// (see legacyKey). After Done it does nothing.
+func (p *Pane) SendKey(k proto.Key) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.emu.SendKey(k)
+	sendKey(p.emu, k)
 }
 
 // Paste sends text as one paste, bracketed if the program turned that on.
