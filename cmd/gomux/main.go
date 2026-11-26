@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/R7rainz/gomux/internal/client"
@@ -100,10 +101,15 @@ func cmdLs(args []string, stdout io.Writer) error {
 	if len(list.Sessions) == 0 {
 		fmt.Fprintln(stdout, "no sessions")
 	}
+	w := tabwriter.NewWriter(stdout, 0, 0, 3, ' ', 0)
 	for _, s := range list.Sessions {
-		fmt.Fprintln(stdout, client.Printable(s.Name))
+		line := client.Printable(s.Name) + "\tcreated " + s.Created.Local().Format("2006-01-02 15:04")
+		if s.Attached > 0 {
+			line += "\t(attached)"
+		}
+		fmt.Fprintln(w, line)
 	}
-	return nil
+	return w.Flush()
 }
 
 func cmdKillServer(args []string, stdout io.Writer) error {

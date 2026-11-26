@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/R7rainz/gomux/internal/client"
 	"github.com/R7rainz/gomux/internal/proto"
 	"github.com/R7rainz/gomux/internal/sock"
 	"github.com/R7rainz/gomux/internal/testutil"
@@ -170,6 +171,42 @@ func TestEndToEnd(t *testing.T) {
 		if !strings.Contains(string(log), want) {
 			t.Errorf("server log lacks %q:\n%s", want, log)
 		}
+	}
+}
+
+func TestLsShowsSessions(t *testing.T) {
+	e := setup(t)
+	srv := e.cmd("server", "--foreground")
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	testutil.Eventually(t, 10*time.Second, "the server's socket", e.socketExists)
+	for _, name := range []string{"api", "notes"} {
+		conn, err := client.Dial(e.path, "vtest")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := proto.SessionNew{Name: name, Dir: t.TempDir(), Cols: 80, Rows: 24, Env: []string{"SHELL=/bin/sh", "HOME=" + t.TempDir()}}
+		if _, err := conn.Request(proto.TypeSessionNew, req); err != nil {
+			t.Fatal(err)
+		}
+		if name == "notes" {
+			conn.Close() // detached, so ls shows only api as attached
+		} else {
+			defer conn.Close()
+		}
+	}
+	date := `created \d{4}-\d\d-\d\d \d\d:\d\d`
+	want := regexp.MustCompile(`^api     ` + date + `   \(attached\)\nnotes   ` + date + `\n$`)
+	testutil.Eventually(t, 10*time.Second, "ls showing api attached and notes detached", func() bool {
+		stdout, _, code := e.gomux("ls")
+		return code == 0 && want.MatchString(stdout)
+	})
+	if _, stderr, code := e.gomux("kill-server"); code != 0 {
+		t.Fatalf("kill-server: code %d, stderr %q", code, stderr)
+	}
+	if err := waitExit(t, srv); err != nil {
+		t.Fatalf("server exit: %v", err) // includes race reports: exit 66
 	}
 }
 
