@@ -28,22 +28,10 @@ func shPane(t *testing.T, script string) *Pane {
 	return p
 }
 
-// screenText is the screen as plain text, one line per row.
-func screenText(s proto.Screen) string {
-	var b strings.Builder
-	for _, l := range s.Lines {
-		for _, r := range l {
-			b.WriteString(r.Text)
-		}
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
 func waitScreen(t *testing.T, p *Pane, want string) {
 	t.Helper()
 	testutil.Eventually(t, 5*time.Second, "the screen to show "+want, func() bool {
-		return strings.Contains(screenText(p.Snapshot()), want)
+		return strings.Contains(testutil.ScreenText(p.Snapshot()), want)
 	})
 }
 
@@ -168,7 +156,7 @@ sleep 100`)
 	waitScreen(t, p, "ready") // the queries were parsed, so any replies are queued
 	p.SendKey(key(vt.KeyEnter))
 	waitScreen(t, p, "got:")
-	s := screenText(p.Snapshot())
+	s := testutil.ScreenText(p.Snapshot())
 	if !strings.Contains(s, "got:E[?") || strings.Contains(s, "evil") || strings.Contains(s, "52;") {
 		t.Fatalf("the input should hold only the DA1 answer:\n%s", s)
 	}
@@ -328,7 +316,7 @@ func TestPaneKeepsLastScreenAfterExit(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("not done")
 	}
-	if !strings.Contains(screenText(p.Snapshot()), "bye") {
+	if !strings.Contains(testutil.ScreenText(p.Snapshot()), "bye") {
 		t.Fatal("the last screen is gone after exit")
 	}
 	within(t, 2*time.Second, "SendKey and Paste after exit", func() {

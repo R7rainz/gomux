@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/R7rainz/gomux/internal/proto"
 )
 
 func TestSocketDirIsShortPrivateAndRemoved(t *testing.T) {
@@ -65,5 +67,12 @@ func TestNotLinkedIntoGomux(t *testing.T) {
 	}
 	if strings.Contains(string(out), "internal/testutil") {
 		t.Fatal("cmd/gomux depends on internal/testutil; only _test.go files may import it")
+	}
+}
+
+func TestScreenTextJoinsRunsIntoLines(t *testing.T) {
+	s := proto.Screen{Lines: []proto.Line{{{Text: "a"}, {Text: "b", Style: proto.Style{Fg: "1"}}}, {}}}
+	if got := ScreenText(s); got != "ab\n\n" {
+		t.Fatalf("got %q", got)
 	}
 }
