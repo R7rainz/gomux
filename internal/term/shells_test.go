@@ -52,19 +52,19 @@ func TestShells(t *testing.T) {
 			// fish 4 shows no prompt until its startup query (DA1) is
 			// answered, so this also proves the emulator's replies arrive.
 			testutil.Eventually(t, 10*time.Second, "a prompt", func() bool {
-				return strings.TrimSpace(screenText(p.Snapshot())) != ""
+				return strings.TrimSpace(testutil.ScreenText(p.Snapshot())) != ""
 			})
 			typeText(p, sh.echo)
 			p.SendKey(key(vt.KeyEnter))
 			testutil.Eventually(t, 10*time.Second, "a line reading ABCD", func() bool {
-				return slices.Contains(strings.Split(screenText(p.Snapshot()), "\n"), "ABCD")
+				return slices.Contains(strings.Split(testutil.ScreenText(p.Snapshot()), "\n"), "ABCD")
 			})
 			typeText(p, "exit 7")
 			p.SendKey(key(vt.KeyEnter))
 			select {
 			case <-p.Done():
 			case <-time.After(10 * time.Second):
-				t.Fatalf("%s didn't exit:\n%s", sh.name, screenText(p.Snapshot()))
+				t.Fatalf("%s didn't exit:\n%s", sh.name, testutil.ScreenText(p.Snapshot()))
 			}
 			if code := p.ExitState().ExitCode(); code != 7 {
 				t.Fatalf("exit code %d, want 7", code)
@@ -98,7 +98,7 @@ func startShell(t *testing.T, name, path string) *Pane {
 	t.Cleanup(p.Kill)
 	t.Cleanup(func() { // runs first (cleanups are LIFO): show what the shell showed
 		if t.Failed() {
-			t.Logf("%s's screen:\n%s", name, screenText(p.Snapshot()))
+			t.Logf("%s's screen:\n%s", name, testutil.ScreenText(p.Snapshot()))
 		}
 	})
 	return p

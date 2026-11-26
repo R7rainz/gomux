@@ -6,9 +6,12 @@ package testutil
 import (
 	"bytes"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/R7rainz/gomux/internal/proto"
 )
 
 // SocketDir returns a short private directory under /tmp for Unix sockets,
@@ -53,4 +56,16 @@ func (b *Buffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.b.String()
+}
+
+// ScreenText is a pane's screen as plain text, one line per row.
+func ScreenText(s proto.Screen) string {
+	var b strings.Builder
+	for _, l := range s.Lines {
+		for _, r := range l {
+			b.WriteString(r.Text)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
