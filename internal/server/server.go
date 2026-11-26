@@ -21,31 +21,62 @@ import (
 // handshakeTimeout bounds how long a new connection may take to send hello.
 var handshakeTimeout = 5 * time.Second
 
+// shutdownFlush is how long each connection gets at shutdown to send what is
+// still queued for it.
+const shutdownFlush = time.Second
+
 type server struct {
 	version string
+	ln      *net.UnixListener
+	socket  string // the socket's path, for panes' GOMUX variable
 	log     *slog.Logger
-	reqs    chan request // to the event loop
+	ctx     context.Context    // the server's lifetime
+	stop    context.CancelFunc // starts the shutdown
+
+	// To the event loop.
+	connected chan *client
+	msgs      chan clientMsg
+	gone      chan *client
+	changed   chan *session
+	exited    chan *session
+
+	forwarders sync.WaitGroup // one per session (see forward)
+
+	// Owned by the event loop.
+	clients    map[*client]struct{}
+	sessions   []*session // in creation order
+	lastPaneID int
 }
 
-type request struct {
-	msg   proto.Message
-	reply chan response
+type clientMsg struct {
+	cl *client
+	m  proto.Message
 }
 
-type response struct {
-	msg      proto.Message
-	shutdown bool // send msg, then shut the server down
-}
-
-// Serve serves clients on ln until ctx is canceled or a client sends
-// server.kill. It then closes the listener (which removes the socket file),
-// closes every client connection, waits for their goroutines and returns.
+// Serve serves clients on ln until ctx is canceled, a client sends
+// server.kill, or the last session ends. It then closes the listener (which
+// removes the socket file), kills every pane, gives each connection
+// shutdownFlush to send what is queued for it, and returns once every
+// goroutine has finished.
 func Serve(ctx context.Context, ln *net.UnixListener, version string, log *slog.Logger) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	s := &server{version: version, log: log, reqs: make(chan request)}
-	go s.loop(ctx)
-	go func() { <-ctx.Done(); ln.Close() }() // unblocks AcceptUnix
+	s := &server{
+		version:   version,
+		ln:        ln,
+		socket:    ln.Addr().String(),
+		log:       log,
+		ctx:       ctx,
+		stop:      stop,
+		connected: make(chan *client),
+		msgs:      make(chan clientMsg),
+		gone:      make(chan *client),
+		changed:   make(chan *session),
+		exited:    make(chan *session),
+		clients:   map[*client]struct{}{},
+	}
+	loopDone := make(chan struct{})
+	go func() { s.loop(ctx); close(loopDone) }() // closes ln as it stops, which ends the accept loop
 
 	var (
 		mu    sync.Mutex
@@ -66,21 +97,19 @@ func Serve(ctx context.Context, ln *net.UnixListener, version string, log *slog.
 		conns[c] = struct{}{}
 		mu.Unlock()
 		wg.Go(func() {
-			s.serveConn(ctx, c, stop)
-			mu.Lock()
-			defer mu.Unlock()
-			if ctx.Err() != nil {
-				return // shutting down: closed below, after the listener
-			}
+			s.serveConn(ctx, c)
 			c.Close()
+			mu.Lock()
 			delete(conns, c)
+			mu.Unlock()
 		})
 	}
-	// Reached only after the listener is closed (socket file removed), so a
-	// client that sees its connection close knows the server is gone.
+	// The deadline bounds clients that don't read what is left for them, and
+	// connections still in their handshake.
+	<-loopDone
 	mu.Lock()
 	for c := range conns {
-		c.Close()
+		_ = c.SetDeadline(time.Now().Add(shutdownFlush))
 	}
 	mu.Unlock()
 	wg.Wait()
@@ -88,32 +117,114 @@ func Serve(ctx context.Context, ln *net.UnixListener, version string, log *slog.
 	return nil
 }
 
-// loop is the event loop: the only goroutine that touches server state.
+// loop is the event loop: the only goroutine that touches server state
+// (CLAUDE.md §6.3). It never blocks on a client or a pane's program.
 func (s *server) loop(ctx context.Context) {
+	defer s.shutdown()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case r := <-s.reqs:
-			r.reply <- s.handle(r.msg)
+		case cl := <-s.connected:
+			s.clients[cl] = struct{}{}
+		case cm := <-s.msgs:
+			s.handle(cm.cl, cm.m)
+		case cl := <-s.gone:
+			s.drop(cl)
+		case se := <-s.changed:
+			for cl := range se.clients {
+				s.queueScreen(cl, se)
+			}
+		case se := <-s.exited:
+			s.end(se)
 		}
 	}
 }
 
-func (s *server) handle(m proto.Message) response {
+// shutdown closes the listener, which removes the socket file, kills every
+// pane in parallel, and then closes every outbox, so each writer sends what is
+// left and closes its connection. A client that sees its connection close
+// therefore knows the socket and the panes are gone.
+func (s *server) shutdown() {
+	s.ln.Close()
+	var wg sync.WaitGroup
+	for _, se := range s.sessions {
+		wg.Go(se.pane.Kill)
+	}
+	wg.Wait()
+	s.forwarders.Wait()
+	for cl := range s.clients {
+		close(cl.out)
+	}
+}
+
+func (s *server) handle(cl *client, m proto.Message) {
+	if _, ok := s.clients[cl]; !ok {
+		return // dropped while this message was on its way
+	}
+	if m.RequestID == "" {
+		s.event(cl, m)
+		return
+	}
 	reply := proto.Message{Version: proto.Version, Type: m.Type, RequestID: m.RequestID}
 	switch m.Type {
 	case proto.TypeSessionList:
-		reply.Payload = mustJSON(proto.SessionList{Sessions: []proto.SessionInfo{}})
+		reply.Payload = mustJSON(s.list())
+	case proto.TypeSessionNew:
+		se, perr := s.newSession(m.Payload)
+		if perr != nil {
+			reply.Error = perr
+			break
+		}
+		reply.Payload = mustJSON(proto.SessionNewReply{Name: se.name})
+		s.send(cl, outgoing{msg: reply})
+		s.attach(cl, se) // after the reply, so the first screen follows it
+		return
 	case proto.TypeServerKill:
-		return response{msg: reply, shutdown: true}
+		s.send(cl, outgoing{msg: reply}) // sent before the connection closes
+		s.log.Info("shutting down at a client's request")
+		s.stop()
+		return
 	default:
 		reply.Error = &proto.Error{Code: proto.CodeUnknownType, Message: fmt.Sprintf("unknown request type %q", m.Type)}
 	}
-	return response{msg: reply}
+	s.send(cl, outgoing{msg: reply})
 }
 
-func (s *server) serveConn(ctx context.Context, c *net.UnixConn, shutdown func()) {
+// event handles a message without a request ID: input for the client's
+// session. Events that can't be used are ignored; they get no reply.
+func (s *server) event(cl *client, m proto.Message) {
+	se := cl.session
+	if se == nil {
+		cl.log.Debug("ignoring an event from a client that isn't attached", "type", m.Type)
+		return
+	}
+	var err error
+	switch m.Type {
+	case proto.TypeInputKey:
+		var k proto.Key
+		if err = json.Unmarshal(m.Payload, &k); err == nil {
+			se.pane.SendKey(k)
+		}
+	case proto.TypeInputPaste:
+		var p proto.Paste
+		if err = json.Unmarshal(m.Payload, &p); err == nil {
+			err = se.pane.Paste(p.Text) // refused whole while the program isn't reading its input
+		}
+	case proto.TypeClientResize:
+		var sz proto.Size
+		if err = json.Unmarshal(m.Payload, &sz); err == nil {
+			err = se.pane.Resize(clampSize(sz.Cols, sz.Rows))
+		}
+	default:
+		err = errors.New("unknown event")
+	}
+	if err != nil {
+		cl.log.Debug("ignoring an event", "type", m.Type, "err", err) // never the payload: it may hold keystrokes
+	}
+}
+
+func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 	uid, pid, err := sock.Peer(c)
 	if err != nil || uid != uint32(os.Getuid()) {
 		s.log.Warn("rejected a connection from another user", "uid", uid, "pid", pid, "err", err)
@@ -123,39 +234,42 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn, shutdown func()
 	if !s.handshake(c, log) {
 		return
 	}
+	cl := newClient(c, log)
+	select {
+	case s.connected <- cl:
+	case <-ctx.Done():
+		return
+	}
+	go cl.writeLoop()
 	log.Debug("client connected")
 	defer log.Debug("client disconnected")
+	s.read(ctx, cl)
+	select {
+	case s.gone <- cl:
+	case <-ctx.Done(): // the loop closes every outbox as it stops
+	}
+	<-cl.done
+}
+
+// read passes the client's messages to the event loop until the connection
+// fails or closes.
+func (s *server) read(ctx context.Context, cl *client) {
 	for {
-		m, err := proto.Read(c)
+		m, err := proto.Read(cl.c)
 		if err != nil {
 			if !errors.Is(err, io.EOF) && ctx.Err() == nil {
-				log.Debug("closing connection", "err", err)
+				cl.log.Debug("closing connection", "err", err)
 			}
 			return
 		}
 		if m.Version != proto.Version {
-			log.Debug("closing connection: message from another protocol version", "version", m.Version)
+			cl.log.Debug("closing connection: message from another protocol version", "version", m.Version)
 			return
 		}
-		log.Debug("request", "type", m.Type) // never the payload: it may hold keystrokes
-		reply := make(chan response, 1)
+		cl.log.Debug("message", "type", m.Type) // never the payload: it may hold keystrokes
 		select {
-		case s.reqs <- request{m, reply}:
+		case s.msgs <- clientMsg{cl, m}:
 		case <-ctx.Done():
-			return
-		}
-		var resp response
-		select {
-		case resp = <-reply:
-		case <-ctx.Done():
-			return
-		}
-		if err := proto.Write(c, resp.msg); err != nil {
-			return
-		}
-		if resp.shutdown { // only after the reply is sent, so the client gets it
-			log.Info("shutting down at a client's request")
-			shutdown()
 			return
 		}
 	}

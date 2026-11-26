@@ -1,0 +1,455 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/R7rainz/gomux/internal/proto"
+	"github.com/R7rainz/gomux/internal/testutil"
+)
+
+// attached is a client with a goroutine reading everything the server sends.
+type attached struct {
+	t       *testing.T
+	c       *net.UnixConn
+	lastID  int
+	replies chan proto.Message
+	closed  chan struct{} // the server closed the connection
+
+	mu      sync.Mutex
+	screen  proto.Screen
+	screens int      // screens received
+	events  []string // other events' types
+}
+
+// connect dials the server and says hello.
+func connect(t *testing.T, path string) *attached {
+	t.Helper()
+	a := &attached{t: t, c: dial(t, path), lastID: 1, replies: make(chan proto.Message, 8), closed: make(chan struct{})}
+	hello(t, a.c)
+	go a.read()
+	return a
+}
+
+func (a *attached) read() {
+	defer close(a.closed)
+	for {
+		m, err := proto.Read(a.c)
+		if err != nil {
+			return
+		}
+		switch {
+		case m.RequestID != "":
+			a.replies <- m
+		case m.Type == proto.TypePaneScreen:
+			var s proto.Screen
+			if json.Unmarshal(m.Payload, &s) == nil {
+				a.mu.Lock()
+				a.screen, a.screens = s, a.screens+1
+				a.mu.Unlock()
+			}
+		default:
+			a.mu.Lock()
+			a.events = append(a.events, m.Type)
+			a.mu.Unlock()
+		}
+	}
+}
+
+func (a *attached) request(typ string, payload any) proto.Message {
+	a.t.Helper()
+	a.lastID++
+	m := proto.Message{Version: proto.Version, Type: typ, RequestID: strconv.Itoa(a.lastID)}
+	if payload != nil {
+		m.Payload = mustJSON(payload)
+	}
+	if err := proto.Write(a.c, m); err != nil {
+		a.t.Fatal(err)
+	}
+	select {
+	case r := <-a.replies:
+		if r.Type != typ || r.RequestID != m.RequestID {
+			a.t.Fatalf("reply %+v does not match request %+v", r, m)
+		}
+		return r
+	case <-time.After(10 * time.Second):
+		a.t.Fatalf("no reply to %s", typ)
+		return proto.Message{}
+	}
+}
+
+func (a *attached) event(typ string, payload any) {
+	a.t.Helper()
+	if err := proto.Write(a.c, proto.Message{Version: proto.Version, Type: typ, Payload: mustJSON(payload)}); err != nil {
+		a.t.Fatal(err)
+	}
+}
+
+// run types line and Enter as key events.
+func (a *attached) run(line string) {
+	a.t.Helper()
+	for _, r := range line {
+		a.event(proto.TypeInputKey, proto.Key{Code: r, Text: string(r)})
+	}
+	a.event(proto.TypeInputKey, proto.Key{Code: '\r'})
+}
+
+func (a *attached) text() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return testutil.ScreenText(a.screen)
+}
+
+func (a *attached) waitLine(want string) {
+	a.t.Helper()
+	testutil.Eventually(a.t, 10*time.Second, "a screen line reading "+want, func() bool {
+		return slices.Contains(strings.Split(a.text(), "\n"), want)
+	})
+}
+
+func (a *attached) waitPrompt() {
+	a.t.Helper()
+	testutil.Eventually(a.t, 10*time.Second, "a prompt", func() bool { return strings.TrimSpace(a.text()) != "" })
+}
+
+func (a *attached) waitEvent(typ string) {
+	a.t.Helper()
+	testutil.Eventually(a.t, 10*time.Second, "a "+typ+" event", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return slices.Contains(a.events, typ)
+	})
+}
+
+func (a *attached) list() []proto.SessionInfo {
+	a.t.Helper()
+	var l proto.SessionList
+	if r := a.request(proto.TypeSessionList, nil); r.Error != nil || json.Unmarshal(r.Payload, &l) != nil {
+		a.t.Fatalf("session.list reply %+v", r)
+	}
+	return l.Sessions
+}
+
+// shellEnv is a minimal client environment with /bin/sh as the shell, plus
+// extra.
+func shellEnv(t *testing.T, extra ...string) []string {
+	return append([]string{"SHELL=/bin/sh", "PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}, extra...)
+}
+
+func newReq(t *testing.T, name string) proto.SessionNew {
+	return proto.SessionNew{Name: name, Dir: t.TempDir(), Cols: 80, Rows: 24, Env: shellEnv(t)}
+}
+
+// attach connects and creates a session with req, failing the test on error.
+func attach(t *testing.T, path string, req proto.SessionNew) *attached {
+	t.Helper()
+	a := connect(t, path)
+	if r := a.request(proto.TypeSessionNew, req); r.Error != nil {
+		t.Fatalf("session.new: %v", r.Error)
+	}
+	return a
+}
+
+func TestSessionRunsAShell(t *testing.T) {
+	r := start(t)
+	a := connect(t, r.path)
+	reply := a.request(proto.TypeSessionNew, newReq(t, "api"))
+	var nr proto.SessionNewReply
+	if reply.Error != nil || json.Unmarshal(reply.Payload, &nr) != nil || nr.Name != "api" {
+		t.Fatalf("session.new reply %+v", reply)
+	}
+	a.waitPrompt()
+	a.run(`echo AB""CD`) // only real output reads ABCD
+	a.waitLine("ABCD")
+}
+
+func TestPaneEnvironment(t *testing.T) {
+	r := start(t)
+	req := newReq(t, "")
+	req.Cols, req.Rows = 200, 30
+	req.Env = shellEnv(t, "MY_VAR=kept", "TERM=xterm-ghostty", "COLORTERM=24bit", "TERM_PROGRAM=ghostty",
+		"TERM_PROGRAM_VERSION=1.2", "TERMINFO=/ghostty/terminfo", "GHOSTTY_RESOURCES_DIR=/ghostty", "GOMUX=/old.sock", "GOMUX_PANE=99")
+	a := attach(t, r.path, req)
+	a.waitPrompt()
+	cases := []struct{ name, want string }{
+		{"MY_VAR", "kept"},
+		{"TERM", "xterm-256color"},
+		{"COLORTERM", "truecolor"},
+		{"TERM_PROGRAM", "gomux"},
+		{"TERM_PROGRAM_VERSION", ""},
+		{"TERMINFO", ""},
+		{"GHOSTTY_RESOURCES_DIR", ""},
+		{"GOMUX", r.path},
+		{"GOMUX_PANE", "1"},
+	}
+	var cmd strings.Builder
+	cmd.WriteString(`printf '%s=[%s]\n'`)
+	for _, c := range cases {
+		cmd.WriteString(" " + c.name + ` "$` + c.name + `"`)
+	}
+	a.run(cmd.String())
+	for _, c := range cases {
+		a.waitLine(c.name + "=[" + c.want + "]")
+	}
+}
+
+func TestShellChoice(t *testing.T) {
+	notExec := t.TempDir() + "/sh"
+	if err := os.WriteFile(notExec, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ name, shell, want string }{
+		{"$SHELL unset", "", "-sh"},
+		{"relative", "SHELL=sh", "-sh"},
+		{"missing", "SHELL=/no/such/shell", "-sh"},
+		{"not executable", "SHELL=" + notExec, "-sh"},
+		{"a directory", "SHELL=/", "-sh"},
+	}
+	if bash, err := exec.LookPath("bash"); err == nil && strings.HasPrefix(bash, "/") {
+		cases = append(cases, struct{ name, shell, want string }{"$SHELL is used", "SHELL=" + bash, "-bash"})
+	}
+	r := start(t)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := newReq(t, c.name)
+			req.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}
+			if c.shell != "" {
+				req.Env = append(req.Env, c.shell)
+			}
+			a := attach(t, r.path, req)
+			a.waitPrompt()
+			a.run(`echo "[$0]"`) // a login shell's $0 starts with "-"
+			a.waitLine("[" + c.want + "]")
+		})
+	}
+}
+
+func TestSessionNewErrors(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "taken"))
+	mod := func(f func(*proto.SessionNew)) proto.SessionNew { req := newReq(t, "x"); f(&req); return req }
+	cases := []struct {
+		name    string
+		payload any
+		code    string
+	}{
+		{"payload of the wrong type", 42, proto.CodeBadRequest},
+		{"no payload", nil, proto.CodeBadRequest},
+		{"control character in the name", mod(func(r *proto.SessionNew) { r.Name = "a\x1b[2Jb" }), proto.CodeBadRequest},
+		{"name too long", mod(func(r *proto.SessionNew) { r.Name = strings.Repeat("x", maxNameLen+1) }), proto.CodeBadRequest},
+		{"relative directory", mod(func(r *proto.SessionNew) { r.Dir = "src" }), proto.CodeBadRequest},
+		{"missing directory", mod(func(r *proto.SessionNew) { r.Dir = "/no/such/dir" }), proto.CodeFailed},
+		{"name taken", mod(func(r *proto.SessionNew) { r.Name = "taken" }), proto.CodeFailed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			b := connect(t, r.path)
+			reply := b.request(proto.TypeSessionNew, c.payload)
+			if reply.Error == nil || reply.Error.Code != c.code {
+				t.Fatalf("got %+v, want error %s", reply, c.code)
+			}
+			if l := b.list(); len(l) != 1 || l[0].Name != "taken" {
+				t.Fatalf("sessions %+v, want only taken", l)
+			}
+		})
+	}
+	a.list() // the first client is unaffected
+}
+
+func TestDefaultNamesAreLowestFreeNumbers(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, ""))
+	b := attach(t, r.path, newReq(t, ""))
+	if got := names(a.list()); !slices.Equal(got, []string{"0", "1"}) {
+		t.Fatalf("sessions %v, want [0 1]", got)
+	}
+	a.waitPrompt()
+	a.run("exit")
+	a.waitEvent(proto.TypeSessionClosed)
+	attach(t, r.path, newReq(t, ""))
+	if got := names(b.list()); !slices.Equal(got, []string{"1", "0"}) {
+		t.Fatalf("sessions %v, want [1 0]", got)
+	}
+}
+
+func names(l []proto.SessionInfo) []string {
+	var n []string
+	for _, s := range l {
+		n = append(n, s.Name)
+	}
+	return n
+}
+
+func TestSizesAreClamped(t *testing.T) {
+	r := start(t)
+	req := newReq(t, "")
+	req.Cols, req.Rows = 100000, 0
+	a := attach(t, r.path, req)
+	size := func() (int, int) { a.mu.Lock(); defer a.mu.Unlock(); return a.screen.Cols, a.screen.Rows }
+	testutil.Eventually(t, 10*time.Second, "a 1000x1 screen", func() bool { c, r := size(); return c == maxCols && r == 1 })
+	a.event(proto.TypeClientResize, proto.Size{Cols: -5, Rows: 100000})
+	testutil.Eventually(t, 10*time.Second, "a 1x500 screen", func() bool { c, r := size(); return c == 1 && r == maxRows })
+}
+
+func TestResizeReachesTheShell(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, ""))
+	a.waitPrompt()
+	a.event(proto.TypeClientResize, proto.Size{Cols: 100, Rows: 30})
+	a.run("stty size")
+	a.waitLine("30 100")
+}
+
+func TestPasteReachesTheShell(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, ""))
+	a.waitPrompt()
+	a.event(proto.TypeInputPaste, proto.Paste{Text: "echo PA\"\"STE\n"}) // the line break is sent as Enter
+	a.waitLine("PASTE")
+}
+
+func TestUnusableEventsAreIgnored(t *testing.T) {
+	r := start(t)
+	a := connect(t, r.path)
+	a.event(proto.TypeInputKey, proto.Key{Code: 'x', Text: "x"}) // not attached yet
+	a.event("no.such", struct{}{})
+	a.list() // still served
+	if r := a.request(proto.TypeSessionNew, newReq(t, "")); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	a.waitPrompt()
+	a.event("no.such", struct{}{})
+	a.event(proto.TypeInputKey, "not a key")
+	a.event(proto.TypeClientResize, 42)
+	a.run(`echo AB""CD`)
+	a.waitLine("ABCD")
+}
+
+func TestScreensAreRateLimited(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, ""))
+	a.waitPrompt()
+	a.run("yes")
+	count := func() int { a.mu.Lock(); defer a.mu.Unlock(); return a.screens }
+	testutil.Eventually(t, 10*time.Second, "y on the screen", func() bool { return strings.Contains(a.text(), "y\ny\n") })
+	// An observation window (CLAUDE.md §15): the pane changes nonstop for a
+	// second, which must cost at most about 60 screens.
+	before := count()
+	time.Sleep(time.Second)
+	if n := count() - before; n > 65 || n < 2 {
+		t.Fatalf("%d screens in a second of nonstop output, want 2 to about 60", n)
+	}
+	a.event(proto.TypeInputKey, proto.Key{Code: 'c', Mod: 4}) // ctrl+c
+}
+
+// A client that stops reading must not slow the server, other clients, or
+// its own pane (CLAUDE.md §6.3).
+func TestSlowClientHurtsNoOne(t *testing.T) {
+	r := start(t)
+	slow := dial(t, r.path)
+	hello(t, slow)
+	reply := roundTrip(t, slow, proto.Message{Version: proto.Version, Type: proto.TypeSessionNew, RequestID: "2", Payload: mustJSON(newReq(t, "slow"))})
+	if reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	// From here on, slow never reads. Its pane floods screens at it.
+	for _, r := range "yes\r" {
+		if err := proto.Write(slow, proto.Message{Version: proto.Version, Type: proto.TypeInputKey, Payload: mustJSON(proto.Key{Code: r, Text: string(r)})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := attach(t, r.path, newReq(t, "other"))
+	other.waitPrompt()
+	for range 5 {
+		start := time.Now()
+		l := other.list()
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("session.list took %v while a client wasn't reading", d)
+		}
+		if len(l) != 2 {
+			t.Fatalf("sessions %+v, want both", l)
+		}
+		time.Sleep(200 * time.Millisecond) // let the flood go on
+	}
+	other.run(`echo AB""CD`)
+	other.waitLine("ABCD")
+}
+
+func TestDisconnectKeepsSession(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "api"))
+	b := connect(t, r.path)
+	if l := b.list(); len(l) != 1 || l[0].Attached != 1 || time.Since(l[0].Created) > time.Minute {
+		t.Fatalf("sessions %+v, want api, attached, created just now", l)
+	}
+	a.c.Close()
+	testutil.Eventually(t, 10*time.Second, "api listed with no client", func() bool {
+		l := b.list()
+		return len(l) == 1 && l[0].Name == "api" && l[0].Attached == 0
+	})
+}
+
+func TestSessionEndsWithItsShellAndServerWithTheLast(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "a"))
+	b := attach(t, r.path, newReq(t, "b"))
+	a.waitPrompt()
+	a.run("exit")
+	a.waitEvent(proto.TypeSessionClosed)
+	if got := names(b.list()); !slices.Equal(got, []string{"b"}) {
+		t.Fatalf("sessions %v, want [b]", got)
+	}
+	b.waitPrompt()
+	b.run("exit")
+	b.waitEvent(proto.TypeSessionClosed)
+	select {
+	case err := <-r.done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.done <- nil // for the cleanup's receive
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server didn't stop after its last session ended")
+	}
+	gone(t, r.path)
+	<-b.closed
+}
+
+func TestKillServerKillsEveryPane(t *testing.T) {
+	r := start(t)
+	var pids []int
+	for _, name := range []string{"a", "b"} {
+		a := attach(t, r.path, newReq(t, name))
+		a.waitPrompt()
+		a.run(`echo "pid=$$"`)
+		var pid int
+		testutil.Eventually(t, 10*time.Second, "the shell's pid", func() bool {
+			m := regexp.MustCompile(`(?m)^pid=(\d+)$`).FindStringSubmatch(a.text())
+			if m != nil {
+				pid, _ = strconv.Atoi(m[1])
+			}
+			return pid > 1
+		})
+		pids = append(pids, pid)
+	}
+	c := dial(t, r.path)
+	hello(t, c)
+	roundTrip(t, c, proto.Message{Version: proto.Version, Type: proto.TypeServerKill, RequestID: "2"})
+	closed(t, c)
+	for _, pid := range pids { // a pane's pid is its process group's ID
+		if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Errorf("process group %d still exists after kill-server returned: %v", pid, err)
+		}
+	}
+}
