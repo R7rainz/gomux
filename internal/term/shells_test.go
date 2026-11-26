@@ -11,13 +11,14 @@ import (
 
 	"github.com/charmbracelet/x/vt"
 
+	"github.com/R7rainz/gomux/internal/proto"
 	"github.com/R7rainz/gomux/internal/testutil"
 )
 
 // typeText types s as key presses.
 func typeText(p *Pane, s string) {
 	for _, r := range s {
-		p.SendKey(vt.KeyPressEvent{Code: r, Text: string(r)})
+		p.SendKey(proto.Key{Code: r, Text: string(r)})
 	}
 }
 

@@ -59,7 +59,7 @@ func within(t *testing.T, d time.Duration, what string, f func()) {
 	}
 }
 
-func key(code rune) vt.KeyPressEvent { return vt.KeyPressEvent{Code: code} }
+func key(code rune) proto.Key { return proto.Key{Code: code} }
 
 func TestSnapshotTurnsCellsIntoStyledRuns(t *testing.T) {
 	cases := []struct {
@@ -203,11 +203,11 @@ func TestPasteKeepsOrderWithKeys(t *testing.T) {
 	p := shPane(t, fmt.Sprintf(`stty -icanon -echo; echo ready; dd bs=1 count=%d 2>/dev/null; echo; sleep 100`, 3*rounds))
 	waitScreen(t, p, "ready")
 	for range rounds {
-		p.SendKey(vt.KeyPressEvent{Code: 'a', Text: "a"})
+		p.SendKey(proto.Key{Code: 'a', Text: "a"})
 		if err := p.Paste("b"); err != nil {
 			t.Fatal(err)
 		}
-		p.SendKey(vt.KeyPressEvent{Code: 'c', Text: "c"})
+		p.SendKey(proto.Key{Code: 'c', Text: "c"})
 	}
 	waitScreen(t, p, strings.Repeat("abc", rounds))
 }
