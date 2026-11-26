@@ -137,6 +137,27 @@ func TestPaneShowsOutput(t *testing.T) {
 // 52 ; ?), then for the device attributes (DA1), and reads its input. Only
 // the DA1 answer may arrive: the other two would let output type
 // attacker-chosen text into the shell (CLAUDE.md §13).
+// Changed is how the server learns a pane needs redrawing.
+func TestChangedSignalsOutputAndResize(t *testing.T) {
+	p := shPane(t, "printf hi; read _")
+	waitScreen(t, p, "hi")
+	select {
+	case <-p.Changed(): // the output's signal; any number of writes leave one
+	case <-time.After(5 * time.Second):
+		t.Fatal("no change signal after output")
+	}
+	// The program now waits silently, so the next signal can only come from
+	// the resize.
+	if err := p.Resize(100, 30); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Changed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("no change signal after resize")
+	}
+}
+
 func TestPaneAnswersQueriesButNotHostileOnes(t *testing.T) {
 	p := shPane(t, `stty -echo
 printf '\033]0;evil-title\007\033[21t\033]52;c;?\007\033[c'
