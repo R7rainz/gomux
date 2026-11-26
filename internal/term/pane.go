@@ -24,7 +24,8 @@ type Pane struct {
 	mu  sync.Mutex // guards every emulator call except reads of its reply pipe, and bracketedPaste
 	emu *vt.Emulator
 
-	bracketedPaste bool // the program turned on bracketed paste (mode 2004)
+	bracketedPaste bool          // the program turned on bracketed paste (mode 2004)
+	changed        chan struct{} // see Changed
 }
 
 // StartPane runs the program described by s with a new emulator of the same
@@ -36,7 +37,7 @@ func StartPane(s Spec) (*Pane, error) {
 	if err := checkSize(s.Cols, s.Rows); err != nil {
 		return nil, err
 	}
-	p := &Pane{emu: vt.NewEmulator(s.Cols, s.Rows)}
+	p := &Pane{emu: vt.NewEmulator(s.Cols, s.Rows), changed: make(chan struct{}, 1)}
 	// Mode changes, including the ones a full reset (ESC c) makes, all go
 	// through these callbacks, which run inside emulator calls, under p.mu.
 	p.emu.SetCallbacks(vt.Callbacks{
@@ -65,7 +66,9 @@ type screenWriter struct{ p *Pane }
 func (w screenWriter) Write(b []byte) (int, error) {
 	w.p.mu.Lock()
 	defer w.p.mu.Unlock()
-	return w.p.emu.Write(b)
+	n, err := w.p.emu.Write(b)
+	w.p.markChanged()
+	return n, err
 }
 
 // drainReplies hands the emulator's query replies and encoded input to the
@@ -139,6 +142,7 @@ func (p *Pane) Resize(cols, rows int) error {
 		return err
 	}
 	p.emu.Resize(cols, rows)
+	p.markChanged()
 	return nil
 }
 
@@ -148,6 +152,19 @@ func (p *Pane) Snapshot() proto.Screen {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return snapshot(p.emu)
+}
+
+// Changed receives a value after the screen may have changed: after output
+// reached the emulator, and after a resize. Values don't queue up: one stands
+// for any number of changes, so take a fresh Snapshot after receiving it. It
+// is never closed; Done reports the end.
+func (p *Pane) Changed() <-chan struct{} { return p.changed }
+
+func (p *Pane) markChanged() {
+	select {
+	case p.changed <- struct{}{}:
+	default: // one is already waiting
+	}
 }
 
 // Kill stops the program; see Term.Kill.
