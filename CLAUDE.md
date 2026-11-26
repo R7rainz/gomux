@@ -38,8 +38,9 @@ Phase 2 has started:
 - **Item 006** added `internal/term`, which runs a program on a PTY with input, output, resize, exit and kill.
 - **Item 007** organized the tests: shared helpers in `internal/testutil`, and the conventions in §15.
 - **Item 008** added server-side screen state: `term.Pane` attaches an `x/vt` emulator to a `Term`, answers terminal queries, takes key and paste events, and returns screen snapshots (`proto.Screen`). The installed-shell test matrix runs in CI.
+- **Item 009** added sessions to the server. `session.new` starts the client's login shell in a one-pane session and attaches the connection, which then receives the pane's screens and sends keys, pastes and resizes. The server stops when its last session ends, and `ls` shows each session's creation time and attachment.
 
-There are no sessions yet, and nothing draws a pane. Next: the `gomux new` item (server autostart, the first session, and a client that draws one pane).
+Nothing draws a pane yet, and the server is started by hand. Next: the `gomux new` item (server autostart, the `gomux new` command, and a client that draws the pane), then the terminal-colors item (§6.6).
 
 ## 3. Commands
 
@@ -157,7 +158,7 @@ gomux --version           binary version + protocol version, e.g. "gomux v0.1.0 
     - a socket that refuses connections → removed as stale;
     - anything that isn't a socket → refused.
   - **Peer check, both directions:** the server rejects clients from another UID, and the client refuses a server run by another UID. Both use kernel peer credentials: `SO_PEERCRED` on Linux, `LOCAL_PEERCRED` and `LOCAL_PEERPID` on macOS, via `golang.org/x/sys/unix`.
-- The server is the source of truth for runtime state, outlives its clients, and exits when the last session ends (once sessions exist; until then it runs until killed).
+- The server is the source of truth for runtime state, outlives its clients, and exits when its last session ends, like tmux (item 009). A server that has no session yet, such as one just started, keeps running.
 - **Upgrades:**
   - `brew upgrade` or `apt upgrade` does not restart a running server. It never talks across versions silently.
   - On a protocol-version mismatch, every command explains it and points to `gomux kill-server`.
@@ -184,9 +185,11 @@ Dependencies point one way: `client → proto, sock, config`; `server → proto,
 
 ### 6.3 Concurrency
 
-- **One event-loop goroutine** in the server owns every session, window, pane and layout. Client connections and panes talk to it over channels, and it never blocks on I/O. This replaces lock-per-struct designs.
+- **One event-loop goroutine** in the server owns every session, window, pane and layout. Client connections and panes talk to it over channels, and it never blocks on I/O or on a client. This replaces lock-per-struct designs.
+  - Starting a pane's process (fork and exec, milliseconds) runs in the loop. `Kill`, which can take seconds, runs only at shutdown.
+  - **Shutdown order** (`kill-server`, SIGTERM, SIGINT, or the last session ending): close the listener, which removes the socket; kill every pane in parallel; close every client's outbox. Each connection then gets 1 s to send what is left before it closes, so when `kill-server` returns, every pane is gone.
 - **Each pane's `term.Term`** (item 006) owns three goroutines:
-  - **reader:** continuously drains the PTY master into `Spec.Output` (the pane's emulator, guarded by its own mutex), which marks the pane dirty and notifies the loop. It must never stall: if nobody reads the PTY, the program in the pane blocks on write. It keeps draining even when `Output` fails, and it discards anything still read after `Done()`, so a torn-down pane never receives output.
+  - **reader:** continuously drains the PTY master into `Spec.Output` (the pane's emulator, guarded by its own mutex; each write signals the pane's `Changed()`). It must never stall: if nobody reads the PTY, the program in the pane blocks on write. It keeps draining even when `Output` fails, and it discards anything still read after `Done()`, so a torn-down pane never receives output.
   - **writer:** writes queued input to the master. `Term.Write` never blocks the caller.
     - While input is queued or in flight, a write that would push the total past 1 MiB fails, so a program that stops reading its input stalls only itself.
     - A write into an idle queue is accepted whatever its size (a large paste).
@@ -196,8 +199,12 @@ Dependencies point one way: `client → proto, sock, config`; `server → proto,
 - **Each pane's emulator reply pipe** (`x/vt`): query replies and encoded input both come out of `emu.Read`, an `io.Pipe` that blocks the emulator until someone reads. One goroutine per pane (the reply drain) hands them to `Term.Write`. Two caveats found in the spike, both handled:
   - Replies are written while the emulator's lock is held. If the app stops reading its input and the PTY's input buffer fills, a drain that wrote to the PTY would block, and with it the pane's emulator writes and screen reads. `Term.Write` never blocks (its queue is capped at 1 MiB), and once the queue is full the drain drops the bytes, so a stuck app stalls only its own input. `TestStuckProgramDoesNotStallScreen` guards this.
   - In `x/vt` v0.1.0, `Close()` races with a concurrent `Read` (an unsynchronized flag, found with the race detector). The emulator's `Close` is never called. When the `Term` is done, a goroutine closes `emu.InputPipe()` instead, which ends the drain.
-- **Each client** has a reader goroutine (decode frames → loop) and a writer goroutine with a bounded queue. If a client is slow, its queued screen updates are dropped and replaced by a fresh snapshot. A slow client never blocks the loop or a pane.
-- **Render tick:** dirty panes go out to clients at most about 60 times per second, so `cat bigfile` cannot flood the socket.
+- **Each pane's forwarder** (server, item 009) waits on the pane's `Changed()` and `Done()` and passes both to the loop.
+  - After passing a change it sleeps 1/60 s, and changes meanwhile collapse into the one waiting signal. That is the whole render tick: a pane costs at most about 60 screens a second, so `cat bigfile` can't flood the socket.
+  - Typing echoes without delay, and an idle pane costs nothing: there is no ticker.
+- **Each client** has a reader goroutine (decode frames → loop) and a writer goroutine that sends an ordered outbox (`internal/server/client.go`).
+  - A screen is queued as a marker, at most one per client at a time, and the writer takes the snapshot when it reaches it. So a slow client skips screens instead of falling behind, its screens stay in order with replies and events, and snapshots cost the loop nothing.
+  - The loop only queues without blocking. Besides its one screen, an outbox holds at most 64 messages; a client that lets it fill has stopped reading and is disconnected. A slow client never blocks the loop or a pane.
 - Every goroutine has an owner and a `context` for shutdown. `go test -race` must pass.
 
 ### 6.4 Data model
@@ -210,7 +217,7 @@ Window   ID, Name, Layout tree, ActivePane, Zoomed
 Pane     ID, Term (a term.Pane: PTY + process + emulator), Cwd, Size, Title, ExitStatus
 ```
 
-IDs are monotonically increasing integers per server. They are never reused and never slice indexes. Names are user labels, and session names are unique per server. A window's displayed number is its position, which is separate from its ID.
+Until windows exist (Phase 4), a session holds its one pane directly; nothing refers to sessions by ID yet, so they have none. IDs are monotonically increasing integers per server, starting at 1. They are never reused and never slice indexes. Names are user labels, and session names are unique per server. A window's displayed number is its position, which is separate from its ID.
 
 ### 6.5 Layout tree (`internal/layout`)
 
@@ -223,14 +230,14 @@ IDs are monotonically increasing integers per server. They are never reused and 
 
 ### 6.6 Terminal engine (`internal/term`)
 
-- **Spawn** with `pty.StartWithSize` (creack/pty). The shell is `general.shell`, else `$SHELL`, else `/bin/sh`, started as a login shell (argv0 prefixed with `-`, e.g. `-fish`, like tmux) so the profile's PATH loads. This matters on macOS. Which shell it is never matters (§8).
+- **Spawn** with `pty.StartWithSize` (creack/pty). The shell is `general.shell`, else `$SHELL`, else `/bin/sh`. `$SHELL` comes from the creating client's environment and is used only if it is an absolute path to an executable file; otherwise the pane gets `/bin/sh`, as in tmux (item 009; `general.shell` comes with config loading). It is started as a login shell (argv0 prefixed with `-`, e.g. `-fish`, like tmux) so the profile's PATH loads. This matters on macOS. Which shell it is never matters (§8).
 - **Environment:** a new session inherits the environment of the client that created it, sent in the request. The server's own environment may be stale (PATH, virtualenvs). Panes also get `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=gomux`, `GOMUX=<socket path>` and `GOMUX_PANE=<pane id>`.
   - Variables identifying the outer terminal are removed: `TERM_PROGRAM_VERSION`, `TERMINFO`, and `GHOSTTY_*` for Ghostty (add other terminals' variables as they're found). Otherwise shells and apps detect the outer terminal and use features our emulator doesn't implement.
   - `TERM` must advertise only what the emulator actually implements. Shipping our own terminfo entry is a non-goal.
 - **Output:** PTY bytes go into the emulator (screen, alternate screen, cursor, modes, scrollback ring). Output is never treated as plain text.
 - **Query replies:** the emulator's answers to device attributes, cursor-position reports and OSC 10/11 color queries are written back to the PTY. Without them, apps such as nvim and fish stall or misbehave (fish 4 shows no prompt until DA1 is answered).
   - Every reply `x/vt` can write is numeric or fixed. It has no title reports, clipboard reads or DCS replies, so pane output can't make it type chosen text back into the shell (item 008 checked the source; `TestPaneAnswersQueriesButNotHostileOnes` pins it).
-  - **Known limits, both about default colors, to be solved together once a client draws panes:**
+  - **Known limits, both about default colors, to be solved together in the terminal-colors item, after the `gomux new` item:**
     - `x/vt` answers OSC 10/11 queries with white on black, so apps pick dark-background colors even in a light terminal. Fix: the client reports the outer terminal's colors and the server sets them as the emulator's defaults.
     - Default colors an app *sets* with OSC 10/11 (theme scripts such as base16-shell) aren't in snapshots: unstyled cells go out as the default (`""`). Fix: send the pane's default colors in `proto.Screen`.
 - **Resize:** client SIGWINCH → `resize` message → server recomputes the layout → per pane, `pty.Setsize` (the kernel delivers SIGWINCH to the pane's foreground process group), then emulator resize. Both happen under the pane's lock, which the app's output also needs, so its redraw lands in an emulator that already has the new size; a resize the PTY refuses changes nothing (`Pane.Resize`). With several clients on one session, the most recently active client's size wins.
@@ -247,20 +254,23 @@ IDs are monotonically increasing integers per server. They are never reused and 
   - The group is signalled only while the pane is live or the group still has members. A group ID can't be reused while any member is alive.
   - **After `Done()`, `Kill` does nothing.** The pane has ended, jobs it left behind follow "Pane exit" above, and its group ID could by then belong to an unrelated group after PID wraparound (macOS PIDs only go up to 99999).
   - **Why not just close the master:** on macOS `creack/pty` opens it as a blocking descriptor, and Go postpones the real `close()` while the reader goroutine is blocked in `read()`. Item 006 measured it: closing the master alone didn't hang up `sleep` within 2 s.
-- **Server shutdown** (`kill-server`, SIGTERM, SIGINT): stop accepting connections, `Kill` every pane in parallel (SIGHUP, then SIGKILL after the grace period), remove the socket and exit. No process in a live pane's process group survives server shutdown; this must be stated in the README. Not covered: jobs left behind by panes whose program had already exited, programs started with `nohup` or `setsid`, and jobs an interactive shell moved to their own group that ignore the hang-up it forwards. If the server crashes, the kernel closes the PTY masters and the result is the same.
+- **Server shutdown** (`kill-server`, SIGTERM, SIGINT, or the last session ending): stop accepting connections and remove the socket, `Kill` every pane in parallel (SIGHUP, then SIGKILL after the grace period), give each connection up to 1 s to receive what is queued for it, and exit (§6.3). No process in a live pane's process group survives server shutdown; this must be stated in the README. Not covered: jobs left behind by panes whose program had already exited, programs started with `nohup` or `setsid`, and jobs an interactive shell moved to their own group that ignore the hang-up it forwards. If the server crashes, the kernel closes the PTY masters and the result is the same.
   - The server survives SIGHUP by catching and discarding it (`signal.Notify`), **not** `signal.Ignore`. An ignored signal stays ignored in every program the server starts, which would make panes deaf to `Kill`'s hang-up. Found by item 006's security review; `TestHangupsHandledNotIgnored` guards it.
 - **Restoring the client terminal:** on exit, on panic and on server EOF, the client leaves the alternate screen, shows the cursor, turns off mouse, bracketed-paste and focus reporting, and restores cooked mode. Bubble Tea handles normal exit; the panic and EOF paths need explicit handling.
 
 ### 6.7 Rendering and input
 
 - **The server runs the emulators; clients never parse pane output.** A reattaching client needs the current screens, and several clients must see the same thing.
-- **Server → client:** on attach, the full window state (pane rects, metadata) plus a full screen for each visible pane. After that, per-pane dirty lines (cells as style runs) and the cursor.
+- **Server → client:** `pane.screen` events, each a whole `proto.Screen` (style runs and the cursor): one on attach, then one after each change, rate-limited (§6.3). Window state (pane rects, metadata) joins them with windows (Phase 4).
+  - `shortcut: whole screens, not changed lines; scrolling output changes every line anyway. Item 009 measured a 200×50 screen with a truecolor change every 4 cells at 156 KB and 2.2 ms to snapshot and encode (537 KB and 3.2 ms with a change in every cell). If that shows up in profiles, add §6.8's binary frame.`
 - **The client composes** pane contents at their rects, borders, the status bar, the palette and overlays, using Bubble Tea and Lipgloss.
   - A `proto.Run` carries text, not column positions, so the client must measure each grapheme with the same width rules as `x/vt` (ultraviolet's). For example, `x/vt` gives "❤️" (U+2764 + VS16) two columns where `wcwidth` gives one, and a mismatch shifts the rest of that line. If the two ever have to disagree, add start columns to runs (a protocol change).
 - **Input travels as events, not bytes** (decided by the prototype spike, item 002).
   - The client receives Bubble Tea v2's key, paste and mouse events. Prefix and bound keys become commands.
   - Everything else goes to the server as events: key events (code, text, modifiers), paste text, and mouse events translated to pane coordinates.
   - The server feeds them to the pane's emulator (`SendKey`, `Paste`, `SendMouse`), which encodes them according to the modes the app turned on: application cursor keys, bracketed paste, mouse modes. Only the emulator knows those modes, so encoding has to happen next to it.
+  - **Keys are first reduced to what xterm sends** (`internal/term/keys.go`, item 009). Clients report combinations such as Shift+Enter, Ctrl+Shift+A and Ctrl+Left as distinct keys (Bubble Tea turns on key disambiguation), and `x/vt` sends nothing for combinations it has no legacy encoding for. So Shift+Enter sends Enter, Ctrl+Shift+A sends Ctrl+A, and the pane encodes modified cursor, editing and function keys in xterm's `CSI 1;m` form itself. `TestEveryKeyCombinationTypesSomething` checks every common key with every Shift/Ctrl/Alt combination.
+  - **Mouse events** come with the windows-and-panes item, which first uses the mouse itself (focus, wheel). Forwarding them means capturing the mouse, which turns off the outer terminal's own text selection, so item 009's review moved them there.
   - Pressing the prefix twice sends it through literally. Mouse events reach the app only if it enabled mouse mode; otherwise gomux uses them for focus and scrolling.
   - Keep the ESC/alt disambiguation delay short (≤25 ms by default); tmux's 500 ms default is a well-known vim annoyance.
 - **Rejected: raw stdin pass-through.** The outer terminal encodes keys according to *its* modes, not the inner app's. Arrows in vim, paste markers and mouse coordinates would all need translating, which means re-implementing what the emulator already does.
@@ -287,6 +297,12 @@ Implemented in item 003; `internal/proto/proto.go` is the reference.
   - After the handshake, a message carrying another `version` closes the connection.
 - **Encoding:** JSON is written without HTML escaping, so `<`, `>` and `&` aren't inflated into 6-byte escapes.
 - Input travels as events (§6.7): key events, paste text and mouse events, not raw bytes.
+- **Sessions and input** (item 009):
+  - `session.new` is a request; afterwards the connection is attached to the new session.
+  - Events from server to client: `pane.screen` and `session.closed`. From client to server: `input.key`, `input.paste` and `client.resize`.
+  - Events carry no `request_id` and get no reply. Events the server can't use (unknown, undecodable, or from a connection that isn't attached) are ignored.
+  - Keys carry ultraviolet's numeric key codes and modifier bits, shared by Bubble Tea v2 and `x/vt`. Ultraviolet numbers them with `iota`, so `TestKeyCodesArePinned` pins them: an upgrade that moves them is a protocol change.
+  - Error codes: `version_mismatch`, `unknown_type`, `bad_request` (malformed or invalid) and `failed` (valid, but couldn't be carried out).
 - `shortcut: screen updates are JSON too; if profiling shows encoding or bandwidth cost, add a binary frame type behind the same length prefix.`
 
 ### 6.9 Configuration (`internal/config`)
@@ -454,7 +470,8 @@ This is the spec's phase order with four deliberate changes, marked ⚠. Each ph
    - Built on `x/vt` with event-based input (§6.7, §7).
    - ✓ PTY spawn, I/O, resize, exit, kill: item 006 (`internal/term`).
    - ✓ Server-side screen state and the shell matrix (§8) in CI: item 008 (`term.Pane`, `proto.Screen`).
-   - A single pane drawn from those snapshots by a client: the `gomux new` item.
+   - ✓ Sessions in the server (`session.new`, screen streaming, input events): item 009, split from the `gomux new` item at review.
+   - A single pane drawn from those snapshots by a client, plus server autostart and the `gomux new` command: the `gomux new` item.
    - Exit: nvim, btop and fish are usable in one pane, resize works, and no zombie processes are left.
    - ⚠ VT emulation moves here from the spec's Phase 5. Splits and reattach both need server-side screen state, so they cannot be built on raw byte forwarding. Phase 5 hardens the emulator.
 3. **Sessions.**
@@ -465,6 +482,7 @@ This is the spec's phase order with four deliberate changes, marked ⚠. Each ph
    - → **Release v0.1.0** (§10, the "day one" channels).
 5. **Terminal reliability.**
    - Scrollback and copy mode with OSC 52; multiple clients.
+   - Scrollback memory: `x/vt` keeps scrollback as full rows of 112-byte cells, so 10,000 lines of a 240-column pane take about 270 MB (measured in item 009). Bounded, but worth trimming.
    - Alternate-screen and wide-character edge cases, query replies, focus-event passthrough.
    - Terminal restoration on crash; throughput (`yes`, large `cat`).
 6. **Configuration and workspaces.**
@@ -536,7 +554,7 @@ Target installs: `brew install`, `yay -S` / `paru -S` (AUR helpers that wrap pac
 Resolve each one, then record the answer in the section it affects.
 
 1. Default prefix key: `ctrl-space` (conflicts with macOS input switching and editor completion) or `ctrl-a`/`ctrl-b` → §6.9.
-2. Server exits when the last session ends (assumed yes, like tmux) → §6.1.
+2. Resolved in item 009: the server exits when its last session ends, like tmux (§6.1).
 3. Size policy for multiple clients (assumed: latest active client wins) → §6.6.
 4. External plugin ABI (Phase 8 spike) → §6.12.
 
@@ -586,7 +604,7 @@ Security is checked at fixed points, not when someone remembers.
 | CI | Every push: `gofmt`, `govulncheck`, `go vet`, `staticcheck`, `go test -race`. Weekly: a scheduled `govulncheck`, so new CVEs in dependencies show up without a push. |
 
 **Trust boundaries in gomux** (what the checks look at):
-- **The socket.** Other local users are kept out by the 0600/0700 permissions, the refusal of unsafe directories, and the peer-UID check in both directions (§6.1). Malformed or oversized frames hit the size limit and the fuzzed decoder, and bad input never panics the server. Sizes a client sends for panes are capped before they reach an emulator, which allocates cols × rows cells (from the `gomux new` item). Server-supplied text is stripped of control characters before the client prints it (`client.Printable`).
+- **The socket.** Other local users are kept out by the 0600/0700 permissions, the refusal of unsafe directories, and the peer-UID check in both directions (§6.1). Malformed or oversized frames hit the size limit and the fuzzed decoder, and bad input never panics the server. Sizes a client sends for panes are capped at 1000 columns × 500 rows before they reach an emulator, which allocates cols × rows cells (about 119 MB at the cap; item 009). Each client's outbox is bounded (one screen waiting and 64 other messages, then a disconnect). Server-supplied text is stripped of control characters before the client prints it (`client.Printable`).
 - **Pane output is untrusted.** Any program, or `cat` of a downloaded file, can emit escape sequences, and they must never inject input into the shell.
   - Don't implement reports that echo attacker-controlled text back to the PTY (window and icon title reports).
   - Allow OSC 52 clipboard *writes* only, never clipboard reads.
