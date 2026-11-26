@@ -252,7 +252,7 @@ Nothing is user-visible yet. The `gomux new` item sends these snapshots to a cli
 - [x] CLAUDE.md updated (see Design and Notes)
 - [x] `go test -race ./...` and `govulncheck ./...` pass; the race tests also pass under load
 - [x] `/security-review` and `/code-review` findings fixed or rejected with a reason here
-- [ ] CI green; merged with Rebase and merge
+- [x] CI green; merged with Rebase and merge (PR #5)
 
 ## Open questions
 
