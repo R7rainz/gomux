@@ -60,7 +60,7 @@ func (s *server) newSession(payload json.RawMessage) (*session, *proto.Error) {
 		Path: shell,
 		Args: []string{"-" + filepath.Base(shell)}, // a login shell, so the profile sets PATH
 		Dir:  req.Dir,
-		Env:  paneEnv(req.Env, s.socket, s.lastPaneID),
+		Env:  paneEnv(req.Env, shell, s.socket, s.lastPaneID),
 		Cols: cols,
 		Rows: rows,
 	})
@@ -187,19 +187,20 @@ func getenv(env []string, key string) string {
 
 // paneEnv is a pane's environment (CLAUDE.md §6.6): the client's, without the
 // variables that describe the outer terminal (programs would use features the
-// emulator doesn't have), and with gomux's own.
-func paneEnv(env []string, socket string, paneID int) []string {
+// emulator doesn't have), and with gomux's own. SHELL names the shell the pane
+// runs, as in tmux, so programs that start $SHELL don't try a rejected one.
+func paneEnv(env []string, shell, socket string, paneID int) []string {
 	out := slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
 		k, _, _ := strings.Cut(kv, "=")
 		return slices.Contains(replacedVars, k) || strings.HasPrefix(k, "GHOSTTY_")
 	})
-	return append(out, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=gomux",
+	return append(out, "SHELL="+shell, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=gomux",
 		"GOMUX="+socket, "GOMUX_PANE="+strconv.Itoa(paneID))
 }
 
 // replacedVars are removed from the client's environment, and some of them
 // set again by paneEnv.
-var replacedVars = []string{"TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERMINFO", "GOMUX", "GOMUX_PANE"}
+var replacedVars = []string{"SHELL", "TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERMINFO", "GOMUX", "GOMUX_PANE"}
 
 // clampSize caps a client's terminal size before it reaches an emulator,
 // which allocates cols × rows cells (CLAUDE.md §13).
