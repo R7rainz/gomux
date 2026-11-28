@@ -121,10 +121,6 @@ func TestPaneShowsOutput(t *testing.T) {
 	}
 }
 
-// The program asks for its title back (CSI 21 t) and for the clipboard (OSC
-// 52 ; ?), then for the device attributes (DA1), and reads its input. Only
-// the DA1 answer may arrive: the other two would let output type
-// attacker-chosen text into the shell (CLAUDE.md §13).
 // Changed is how the server learns a pane needs redrawing.
 func TestChangedSignalsOutputAndResize(t *testing.T) {
 	p := shPane(t, "printf hi; read _")
@@ -146,6 +142,10 @@ func TestChangedSignalsOutputAndResize(t *testing.T) {
 	}
 }
 
+// The program asks for its title back (CSI 21 t) and for the clipboard (OSC
+// 52 ; ?), then for the device attributes (DA1), and reads its input. Only
+// the DA1 answer may arrive: the other two would let output type
+// attacker-chosen text into the shell (CLAUDE.md §13).
 func TestPaneAnswersQueriesButNotHostileOnes(t *testing.T) {
 	p := shPane(t, `stty -echo
 printf '\033]0;evil-title\007\033[21t\033]52;c;?\007\033[c'
