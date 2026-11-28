@@ -1,6 +1,7 @@
 package term
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -13,15 +14,18 @@ import (
 
 // sendKey types k into e, as a legacy terminal (xterm) would send it.
 func sendKey(e *vt.Emulator, k proto.Key) {
-	if key, seq := legacyKey(k); seq != "" {
-		e.SendText(seq)
+	key, seq := legacyKey(k)
+	if seq != "" || key == (vt.KeyPressEvent{}) {
+		e.SendText(seq) // for no key, an empty write: harmless, and still one write per key
 	} else {
 		e.SendKey(key)
 	}
 }
 
 // legacyKey reduces k to what xterm sends for it: either a key x/vt can
-// encode (which honors the program's modes), or the bytes themselves.
+// encode (which honors the program's modes), or the bytes themselves, or
+// neither for a key legacy terminals don't have, such as F13. (x/vt would
+// type U+FFFD for those: it falls back to string(code).)
 //
 // x/vt v0.1.0 encodes keys the legacy way only and sends nothing for a
 // combination it has no case for. Clients report many such combinations as
@@ -32,6 +36,9 @@ func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 	code, text := k.Code, k.Text
 	mod := uv.KeyMod(k.Mod) & (uv.ModShift | uv.ModAlt | uv.ModCtrl) // the only ones legacy terminals send
 	alt := mod & uv.ModAlt
+	if c, ok := keypadKeys[code]; ok {
+		code = c
+	}
 
 	if final, ok := xtermKeys[code]; ok && mod != 0 {
 		m := strconv.Itoa(1 + int(mod)) // xterm's parameter: 1 + shift(1) + alt(2) + ctrl(4), the same bits as uv's
@@ -45,7 +52,12 @@ func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 		mod = uv.ModShift | alt // back-tab, with or without ctrl
 	case code == vt.KeyBackspace && mod&uv.ModCtrl != 0:
 		code, text, mod = 'h', "", uv.ModCtrl|alt // ^H, as most terminals send
-	case code == vt.KeyEnter || code == vt.KeyTab || code == vt.KeyBackspace || code == vt.KeyEscape || code >= uv.KeyExtended:
+	case code >= uv.KeyExtended:
+		if _, ok := xtermKeys[code]; !ok && !slices.Contains(vtKeypad, code) {
+			return key, "" // no legacy encoding
+		}
+		mod = alt
+	case code == vt.KeyEnter || code == vt.KeyTab || code == vt.KeyBackspace || code == vt.KeyEscape:
 		mod = alt
 	case mod&uv.ModCtrl != 0:
 		if s, ok := ctrlKeys[code]; ok {
@@ -78,6 +90,21 @@ var xtermKeys = map[rune]string{
 	vt.KeyF1: "P", vt.KeyF2: "Q", vt.KeyF3: "R", vt.KeyF4: "S",
 	vt.KeyF5: "15", vt.KeyF6: "17", vt.KeyF7: "18", vt.KeyF8: "19",
 	vt.KeyF9: "20", vt.KeyF10: "21", vt.KeyF11: "23", vt.KeyF12: "24",
+}
+
+// keypadKeys are numpad keys x/vt has no case for (clients report them under
+// key disambiguation, with Num Lock off), as the keys they stand for.
+var keypadKeys = map[rune]rune{
+	vt.KeyKpUp: vt.KeyUp, vt.KeyKpDown: vt.KeyDown, vt.KeyKpLeft: vt.KeyLeft, vt.KeyKpRight: vt.KeyRight,
+	vt.KeyKpHome: vt.KeyHome, vt.KeyKpEnd: vt.KeyEnd, vt.KeyKpPgUp: vt.KeyPgUp, vt.KeyKpPgDown: vt.KeyPgDown,
+	vt.KeyKpInsert: vt.KeyInsert, vt.KeyKpDelete: vt.KeyDelete,
+	vt.KeyKpDivide: '/', vt.KeyKpSep: ',',
+}
+
+// vtKeypad are the keypad keys x/vt encodes (unmodified only).
+var vtKeypad = []rune{
+	vt.KeyKp0, vt.KeyKp1, vt.KeyKp2, vt.KeyKp3, vt.KeyKp4, vt.KeyKp5, vt.KeyKp6, vt.KeyKp7, vt.KeyKp8, vt.KeyKp9,
+	vt.KeyKpEnter, vt.KeyKpEqual, vt.KeyKpMultiply, vt.KeyKpPlus, vt.KeyKpComma, vt.KeyKpMinus, vt.KeyKpDecimal,
 }
 
 // ctrlKeys are xterm's control codes for ctrl with keys other than letters
