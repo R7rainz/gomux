@@ -1,8 +1,10 @@
 package term
 
 import (
+	"strings"
 	"testing"
 	"unicode"
+	"unicode/utf8"
 
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/vt"
@@ -40,8 +42,9 @@ func clientKey(code rune, mod uv.KeyMod) proto.Key {
 }
 
 // x/vt sends nothing for combinations it has no case for, such as shift+enter
-// or ctrl+left (see legacyKey). Every common key must type something with
-// every combination of shift, ctrl and alt.
+// or ctrl+left, and U+FFFD for keys it doesn't know (see legacyKey). Every
+// common key must type something real with every combination of shift, ctrl
+// and alt.
 func TestEveryKeyCombinationTypesSomething(t *testing.T) {
 	var codes []rune
 	for _, r := range "abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./ " {
@@ -49,7 +52,9 @@ func TestEveryKeyCombinationTypesSomething(t *testing.T) {
 	}
 	codes = append(codes, vt.KeyEnter, vt.KeyTab, vt.KeyBackspace, vt.KeyEscape,
 		vt.KeyUp, vt.KeyDown, vt.KeyLeft, vt.KeyRight,
-		vt.KeyHome, vt.KeyEnd, vt.KeyPgUp, vt.KeyPgDown, vt.KeyInsert, vt.KeyDelete)
+		vt.KeyHome, vt.KeyEnd, vt.KeyPgUp, vt.KeyPgDown, vt.KeyInsert, vt.KeyDelete,
+		vt.KeyKpUp, vt.KeyKpDown, vt.KeyKpLeft, vt.KeyKpRight, vt.KeyKpHome, vt.KeyKpEnd,
+		vt.KeyKpPgUp, vt.KeyKpPgDown, vt.KeyKpInsert, vt.KeyKpDelete, vt.KeyKpDivide)
 	for f := vt.KeyF1; f <= vt.KeyF12; f++ {
 		codes = append(codes, f)
 	}
@@ -57,8 +62,8 @@ func TestEveryKeyCombinationTypesSomething(t *testing.T) {
 	for _, code := range codes {
 		for mod := range uv.KeyMod(8) { // every combination of shift(1), alt(2) and ctrl(4)
 			k := clientKey(code, mod)
-			if got := kb.typed(k); got == "" {
-				t.Errorf("%v types nothing", uv.Key{Code: k.Code, Text: k.Text, Mod: mod})
+			if got := kb.typed(k); got == "" || strings.ContainsRune(got, utf8.RuneError) {
+				t.Errorf("%v types %q", uv.Key{Code: k.Code, Text: k.Text, Mod: mod}, got)
 			}
 		}
 	}
@@ -98,6 +103,9 @@ func TestKeysTypeWhatXtermSends(t *testing.T) {
 		{"ctrl+1 has no control code", proto.Key{Code: '1', Mod: ctrl}, "1"},
 		{"lock keys are ignored", proto.Key{Code: 'a', Text: "a", Mod: uint16(uv.ModCapsLock | uv.ModNumLock)}, "a"},
 		{"ctrl+a with num lock", proto.Key{Code: 'a', Mod: ctrl | uint16(uv.ModNumLock)}, "\x01"},
+		{"numpad left", proto.Key{Code: vt.KeyKpLeft}, "\x1b[D"},
+		{"ctrl+numpad left", proto.Key{Code: vt.KeyKpLeft, Mod: ctrl}, "\x1b[1;5D"},
+		{"numpad divide", proto.Key{Code: vt.KeyKpDivide}, "/"},
 	}
 	kb := newKeyboard()
 	for _, c := range cases {
@@ -106,6 +114,21 @@ func TestKeysTypeWhatXtermSends(t *testing.T) {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// Keys legacy terminals don't have type nothing, with or without modifiers.
+// x/vt would type U+FFFD for them.
+func TestKeysLegacyTerminalsLackTypeNothing(t *testing.T) {
+	kb := newKeyboard()
+	for _, code := range []rune{vt.KeyF13, vt.KeyF20, vt.KeyF63, vt.KeyMenu, vt.KeyPrintScreen, vt.KeyPause,
+		vt.KeyKpBegin, vt.KeyCapsLock, vt.KeyLeftShift, vt.KeyMediaPlay} {
+		for _, mod := range []uv.KeyMod{0, uv.ModCtrl, uv.ModAlt | uv.ModShift} {
+			k := proto.Key{Code: code, Mod: uint16(mod)}
+			if got := kb.typed(k); got != "" {
+				t.Errorf("%v types %q, want nothing", uv.Key{Code: code, Mod: mod}, got)
+			}
+		}
 	}
 }
 
