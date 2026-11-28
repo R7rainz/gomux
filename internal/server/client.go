@@ -97,7 +97,9 @@ func (s *server) attach(cl *client, se *session) {
 	s.detach(cl)
 	cl.session = se
 	se.clients[cl] = struct{}{}
-	s.queueScreen(cl, se)
+	// Always queue: a screen still waiting may be the previous session's.
+	cl.screenQueued.Store(true)
+	s.send(cl, outgoing{pane: se.pane})
 }
 
 func (s *server) detach(cl *client) {
