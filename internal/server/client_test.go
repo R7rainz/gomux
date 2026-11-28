@@ -5,11 +5,13 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/R7rainz/gomux/internal/proto"
+	"github.com/R7rainz/gomux/internal/term"
 	"github.com/R7rainz/gomux/internal/testutil"
 )
 
@@ -50,4 +52,27 @@ func TestOversizedMessageIsSkipped(t *testing.T) {
 		t.Fatalf("got %+v, %v; want the small message", m, err)
 	}
 	<-cl.done
+}
+
+// A client that moves to another session while the previous session's screen
+// still waits in its outbox must get the new session's screen too.
+func TestSwitchingSessionsQueuesTheNewScreen(t *testing.T) {
+	s := &server{clients: map[*client]struct{}{}}
+	cl := newClient(nil, slog.New(slog.NewTextHandler(io.Discard, nil))) // no writer: everything stays queued
+	s.clients[cl] = struct{}{}
+	a := &session{pane: new(term.Pane), clients: map[*client]struct{}{}}
+	b := &session{pane: new(term.Pane), clients: map[*client]struct{}{}}
+	s.attach(cl, a)
+	s.attach(cl, b)
+	close(cl.out)
+	var panes []*term.Pane
+	for o := range cl.out {
+		panes = append(panes, o.pane)
+	}
+	if !slices.Contains(panes, b.pane) {
+		t.Fatal("no screen queued for the session the client switched to")
+	}
+	if _, ok := a.clients[cl]; ok {
+		t.Fatal("still attached to the previous session")
+	}
 }
