@@ -209,15 +209,16 @@ func TestShellChoice(t *testing.T) {
 	if err := os.WriteFile(notExec, []byte("#!/bin/sh\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// want is the shell's $0 and its $SHELL, which names the shell it is.
 	cases := []struct{ name, shell, want string }{
-		{"$SHELL unset", "", "-sh"},
-		{"relative", "SHELL=sh", "-sh"},
-		{"missing", "SHELL=/no/such/shell", "-sh"},
-		{"not executable", "SHELL=" + notExec, "-sh"},
-		{"a directory", "SHELL=/", "-sh"},
+		{"$SHELL unset", "", "[-sh] [/bin/sh]"},
+		{"relative", "SHELL=sh", "[-sh] [/bin/sh]"},
+		{"missing", "SHELL=/no/such/shell", "[-sh] [/bin/sh]"},
+		{"not executable", "SHELL=" + notExec, "[-sh] [/bin/sh]"},
+		{"a directory", "SHELL=/", "[-sh] [/bin/sh]"},
 	}
 	if bash, err := exec.LookPath("bash"); err == nil && strings.HasPrefix(bash, "/") {
-		cases = append(cases, struct{ name, shell, want string }{"$SHELL is used", "SHELL=" + bash, "-bash"})
+		cases = append(cases, struct{ name, shell, want string }{"$SHELL is used", "SHELL=" + bash, "[-bash] [" + bash + "]"})
 	}
 	r := start(t)
 	for _, c := range cases {
@@ -229,8 +230,8 @@ func TestShellChoice(t *testing.T) {
 			}
 			a := attach(t, r.path, req)
 			a.waitPrompt()
-			a.run(`echo "[$0]"`) // a login shell's $0 starts with "-"
-			a.waitLine("[" + c.want + "]")
+			a.run(`echo "[$0] [$SHELL]"`) // a login shell's $0 starts with "-"
+			a.waitLine(c.want)
 		})
 	}
 }
