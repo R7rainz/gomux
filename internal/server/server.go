@@ -98,6 +98,9 @@ func Serve(ctx context.Context, ln *net.UnixListener, version string, log *slog.
 		mu.Unlock()
 		wg.Go(func() {
 			s.serveConn(ctx, c)
+			if ctx.Err() != nil {
+				<-loopDone // close only after the socket and the panes are gone (see shutdown)
+			}
 			c.Close()
 			mu.Lock()
 			delete(conns, c)

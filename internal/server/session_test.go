@@ -433,15 +433,7 @@ func TestKillServerKillsEveryPane(t *testing.T) {
 		a := attach(t, r.path, newReq(t, name))
 		a.waitPrompt()
 		a.run(`echo "pid=$$"`)
-		var pid int
-		testutil.Eventually(t, 10*time.Second, "the shell's pid", func() bool {
-			m := regexp.MustCompile(`(?m)^pid=(\d+)$`).FindStringSubmatch(a.text())
-			if m != nil {
-				pid, _ = strconv.Atoi(m[1])
-			}
-			return pid > 1
-		})
-		pids = append(pids, pid)
+		pids = append(pids, shellPID(t, a))
 	}
 	c := dial(t, r.path)
 	hello(t, c)
@@ -452,4 +444,38 @@ func TestKillServerKillsEveryPane(t *testing.T) {
 			t.Errorf("process group %d still exists after kill-server returned: %v", pid, err)
 		}
 	}
+}
+
+// A connection that finishes its handshake during shutdown can't be
+// registered any more. It must still close only once the panes are gone, as
+// every other connection does (CLAUDE.md §6.3).
+func TestLateConnectionClosesOnlyAfterPanesDie(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, ""))
+	a.waitPrompt()
+	a.run(`trap '' HUP; echo "pid=$$"`) // ignores the hang-up, so Kill takes its 2 s grace
+	pid := shellPID(t, a)
+	late := dial(t, r.path)
+	other := dial(t, r.path)
+	hello(t, other) // accepted in order, so late is accepted too
+	r.cancel()
+	hello(t, late) // completes while the loop is killing panes
+	closed(t, late)
+	if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("the connection closed while the pane's process group %d still existed: %v", pid, err)
+	}
+}
+
+// shellPID waits for a line "pid=N" on a's screen and returns N.
+func shellPID(t *testing.T, a *attached) int {
+	t.Helper()
+	var pid int
+	testutil.Eventually(t, 10*time.Second, "the shell's pid", func() bool {
+		m := regexp.MustCompile(`(?m)^pid=(\d+)$`).FindStringSubmatch(a.text())
+		if m != nil {
+			pid, _ = strconv.Atoi(m[1])
+		}
+		return pid > 1
+	})
+	return pid
 }
