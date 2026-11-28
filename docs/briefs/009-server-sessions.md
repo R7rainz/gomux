@@ -1,6 +1,6 @@
 # 009 — Sessions in the server
 
-Status: Approved
+Status: Done
 Phase: 2 (CLAUDE.md §9)
 Branch: `feat/009-server-sessions`. Feature work, so it gets a PR (CLAUDE.md §14); this brief is the PR's first commit.
 Issue: none
@@ -256,13 +256,13 @@ So when `gomux kill-server` returns, every pane's process group has been killed.
 
 ## Done when
 
-- [ ] `session.new` starts the user's login shell with the client's environment, attached to the asking connection
-- [ ] Screens stream with coalescing and at most about 60 updates per second; keys, pastes and resizes reach the pane
-- [ ] Sessions end with their shell; the server exits after the last one; `kill-server` kills every pane before returning
-- [ ] `gomux ls` shows the creation time and attachment
-- [ ] CLAUDE.md updated (see Design)
-- [ ] `go test -race ./...` and `govulncheck ./...` pass; the race tests also pass under load
-- [ ] `/security-review` and `/code-review` findings fixed or rejected with a reason here
+- [x] `session.new` starts the user's login shell with the client's environment, attached to the asking connection
+- [x] Screens stream with coalescing and at most about 60 updates per second; keys, pastes and resizes reach the pane
+- [x] Sessions end with their shell; the server exits after the last one; `kill-server` kills every pane before returning
+- [x] `gomux ls` shows the creation time and attachment
+- [x] CLAUDE.md updated (see Design)
+- [x] `go test -race ./...` and `govulncheck ./...` pass; the race tests also pass under load
+- [x] `/security-review` and `/code-review` findings fixed or rejected with a reason here
 - [ ] CI green; merged with Rebase and merge
 
 ## Open questions
@@ -276,4 +276,48 @@ None left. All four were answered at review on 2026-11-26, each as recommended:
 
 ## Notes after implementation
 
-Deviations from this brief, and why.
+**Deviations from the design above:**
+- **Keys needed more than normalizing.** The exhaustive key test (Test plan) showed that `x/vt` v0.1.0 has no encoding at all for modified arrow, Home/End, Insert/Delete, Page Up/Down and function keys. Ctrl+Left, for example, typed nothing. Without the new code, 143 of the 608 combinations tested typed nothing.
+  - The pane now sends those keys itself, in xterm's form (`CSI 1;m X` and `CSI n;m ~`). Ctrl with digits and `/` gets xterm's control codes (Ctrl+/ sends `0x1f`); other Ctrl combinations with no control code send the plain key.
+  - This lives in its own file, `internal/term/keys.go`, rather than in `pane.go`.
+- **`screenText` moved to `testutil.ScreenText`.** The server tests needed it too, and CLAUDE.md §15 says to move a shared helper rather than copy it.
+- **The event loop closes the listener as the first step of its shutdown.** The design had a separate goroutine close it when the context ended. A verbose test run caught `TestCancelShutsDown` failing intermittently: a writer could close its connection before that goroutine had removed the socket file, so a client could see the connection close while the socket still existed. With the loop doing both, the order is fixed: socket removed, panes killed, outboxes flushed and closed. The test then passed 30 times out of 30.
+- **The writer skips a message over the frame limit** instead of dropping the connection. `proto.Write` checks the size before writing anything, so the stream stays intact. Only pathological output (huge grapheme clusters) can produce such a screen. `TestOversizedMessageIsSkipped` covers it.
+- **A pane's `SHELL` names the shell it runs** (code review, finding 6). When the client's `$SHELL` was rejected, the pane used to keep it, so programs that start `$SHELL` (vim's `:sh`) tried the bad one. tmux does the same. Recorded in CLAUDE.md §6.6.
+- **Sessions have no ID.** Nothing refers to sessions by ID yet, so there is no field. Panes have IDs (for `GOMUX_PANE`), counted from 1 per server.
+
+**Measured** (decision 3), at 200×50:
+- A screen with a truecolor foreground and background change every 4 cells is 156 KB of JSON and takes 2.2 ms to snapshot and encode.
+- With a change in every cell, it is 537 KB and 3.2 ms.
+- The brief guessed "a few tens of KB"; that was wrong for colorful screens. At the 60-per-second cap, a pane redrawing such a screen nonstop costs about 13–19% of a core per client.
+- Decision 3 still stands. The common flood is scrolling output, which changes every line, so changed lines wouldn't help. If profiles show the cost, the fix is CLAUDE.md §6.8's binary frame. The numbers are recorded in §6.7.
+
+**Regression proofs** (each test run against code with the behavior removed):
+- Without the key normalization, `TestEveryKeyCombinationTypesSomething` reports 143 combinations that type nothing, and 16 cases of `TestKeysTypeWhatXtermSends` fail.
+- Without the change signal on resize, `TestChangedSignalsOutputAndResize` fails.
+- Without the forwarder's pause, `TestScreensAreRateLimited` counts 227 screens in one second.
+
+**Checks run:**
+- `go test -race -count=5 ./internal/server ./internal/term`, both normally and under CPU load (12 × `yes`).
+- The full suite with `-race`.
+- gofmt, `go vet` and staticcheck for darwin and linux, and govulncheck.
+- Test names before and after: none removed, 25 added (3 of them from the code review).
+
+**`/security-review`:** no findings.
+- It checked that the peer-UID check and handshake still come before any session request.
+- It checked that the shell is started without a shell string, that pane output has no new path into a shell's input, that `ls` strips control characters, and that nothing logs keys, pastes or environment values.
+- Informational only: "session started" logs the shell's path. CLAUDE.md §6.13 allows logging a pane's command at spawn.
+- Carried forward to the `gomux new` item: the client must strip control characters from screen text before drawing it (CLAUDE.md §13).
+
+**`/code-review`** (high): 8 findings. Six were fixed, one rejected and one deferred. Each fix's test failed on the old code.
+1. **Keys x/vt doesn't know typed U+FFFD:** F13 and above, numpad navigation keys with Num Lock off, Menu, Print Screen and others. x/vt's fallback types `string(code)`, which is U+FFFD for codes outside Unicode. Fixed in `keys.go`: numpad navigation keys are sent as the keys they stand for, and keys legacy terminals don't have send nothing. Tests: `TestKeysLegacyTerminalsLackTypeNothing`, plus numpad keys in the exhaustive test, which now also rejects U+FFFD.
+2. **Rejected:** "the event loop can still handle a request after `stop()`, because `select` picks at random among ready cases." It can't happen.
+   - Every send to the loop is a `select` that also waits on `ctx.Done()`, and `stop()` closes that channel, which wakes every sender already waiting.
+   - From then on the loop always has a ready case, so it never waits either. A handoff on an unbuffered channel needs one side waiting, so none can happen.
+   - Two tests built to line up the race never caught it on the old code in 1,800 rounds: one pipelined `server.kill` and `session.new` on one connection; the other queued them on separate connections while the loop forked a shell, and checked the log's order. The check and the test were dropped rather than kept for a bug that doesn't exist.
+3. **A connection that finished its handshake during shutdown closed while the panes were still alive.** It couldn't be registered any more, so it took an early return that skipped the shutdown order. Fixed: during shutdown, such a connection closes only after the loop has finished. Test: `TestLateConnectionClosesOnlyAfterPanesDie`.
+4. **A second `session.new` on one connection could skip the new session's first screen.** The "screen waiting" flag is per client, and the waiting marker could be the previous session's. Fixed: attaching always queues the new session's screen. Test: `TestSwitchingSessionsQueuesTheNewScreen`.
+5. **Deferred to the `gomux new` item:** Ctrl with a non-Latin layout (Ctrl+С types "с"), and Alt+Shift+1 sending `ESC 1` rather than `ESC !`. `proto.Key` carries no base or shifted key, so the server can't know them. Bubble Tea reports them only when the client asks the terminal for alternate keys. The client item checks what it reports and can add the two fields, which is an additive protocol change.
+6. **The pane kept a rejected `$SHELL`.** Fixed (see deviations). `TestShellChoice` now checks `$SHELL` too.
+7. **The new `Changed` test sat between another test and its doc comment.** Moved.
+8. **A fixed sleep in `TestSlowClientHurtsNoOne` wasn't marked as an observation window** (CLAUDE.md §15). It is now.
