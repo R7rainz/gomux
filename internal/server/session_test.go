@@ -381,7 +381,9 @@ func TestSlowClientHurtsNoOne(t *testing.T) {
 		if len(l) != 2 {
 			t.Fatalf("sessions %+v, want both", l)
 		}
-		time.Sleep(200 * time.Millisecond) // let the flood go on
+		// An observation window (CLAUDE.md §15): the flood goes on, and the
+		// next list must still answer promptly.
+		time.Sleep(200 * time.Millisecond)
 	}
 	other.run(`echo AB""CD`)
 	other.waitLine("ABCD")
