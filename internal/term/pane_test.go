@@ -99,9 +99,10 @@ func TestSnapshotTurnsCellsIntoStyledRuns(t *testing.T) {
 	}
 }
 
-// Runs must carry exactly the style of each of their cells, and neighbors must
-// differ, through every kind of style change the emulator can store.
-func TestSnapshotRunsMatchEveryCell(t *testing.T) {
+// Every kind of style change the emulator stores, one after another, gives
+// exactly the runs it gave before snapshots skipped unchanged styles (item
+// 010): the expected line was taken from the code before that change.
+func TestSnapshotOfEveryStyleKind(t *testing.T) {
 	sgrs := []string{"1", "2", "3", "5", "6", "7", "8", "9", "4", "4:2", "4:3", "4:4", "4:5", "58;5;9",
 		"58;2;1;2;3", "31", "91", "38;5;1", "38;5;9", "38;5;196", "38;2;255;0;0", "38;2;255;0;1",
 		"38;2;255;1;0", "38:1", "38:3::1:2:3", "38:3::1:2:4", "41", "48;5;1", "48;2;0;0;0", "40", "22", "0"}
@@ -111,21 +112,47 @@ func TestSnapshotRunsMatchEveryCell(t *testing.T) {
 	}
 	e := vt.NewEmulator(2*len(sgrs)+5, 1)
 	_, _ = e.WriteString(out.String())
-	runs := snapshot(e).Lines[0]
-	x := 0
-	for i, r := range runs {
-		if i > 0 && r.Style == runs[i-1].Style {
-			t.Errorf("runs %d and %d both have %+v", i-1, i, r.Style)
-		}
-		for range len(r.Text) { // ASCII only: one byte per column
-			if want := styleOf(&e.CellAt(x, 0).Style); r.Style != want {
-				t.Errorf("column %d is in a run with %+v, want %+v", x, r.Style, want)
-			}
-			x++
-		}
+
+	// Attributes accumulate: 1 bold, 2 faint, 4 italic, 8 blink, 16 reverse,
+	// 32 conceal, 64 strikethrough; SGR 22 then ends bold and faint.
+	run := func(text string, s proto.Style) proto.Run { return proto.Run{Text: text, Style: s} }
+	ul := func(fg, bg proto.Color) proto.Style { // after SGR 58;2;1;2;3, with every attribute
+		return proto.Style{Fg: fg, Bg: bg, UnderlineColor: "#010203", Attrs: 127, Underline: proto.UnderlineDashed}
 	}
-	if x != 2*len(sgrs) {
-		t.Errorf("runs cover %d columns, want %d", x, 2*len(sgrs))
+	want := proto.Line{
+		run("ab", proto.Style{Attrs: 1}),
+		run("ab", proto.Style{Attrs: 3}),
+		run("ab", proto.Style{Attrs: 7}),
+		run("abab", proto.Style{Attrs: 15}), // slow and rapid blink are one attribute
+		run("ab", proto.Style{Attrs: 31}),
+		run("ab", proto.Style{Attrs: 63}),
+		run("ab", proto.Style{Attrs: 127}),
+		run("ab", proto.Style{Attrs: 127, Underline: proto.UnderlineSingle}),
+		run("ab", proto.Style{Attrs: 127, Underline: proto.UnderlineDouble}),
+		run("ab", proto.Style{Attrs: 127, Underline: proto.UnderlineCurly}),
+		run("ab", proto.Style{Attrs: 127, Underline: proto.UnderlineDotted}),
+		run("ab", proto.Style{Attrs: 127, Underline: proto.UnderlineDashed}),
+		run("ab", proto.Style{UnderlineColor: "9", Attrs: 127, Underline: proto.UnderlineDashed}),
+		run("ab", ul("", "")),
+		run("ab", ul("1", "")),
+		run("ab", ul("9", "")),
+		run("ab", ul("1", "")),
+		run("ab", ul("9", "")),
+		run("ab", ul("196", "")),
+		run("ab", ul("#ff0000", "")),
+		run("ab", ul("#ff0001", "")),
+		run("ab", ul("#ff0100", "")),
+		run("ab", ul("#000000", "")), // transparent
+		run("ab", ul("#fefdfc", "")), // CMY
+		run("ab", ul("#fefdfb", "")),
+		run("abab", ul("#fefdfb", "1")), // basic and indexed 1 are one palette entry
+		run("ab", ul("#fefdfb", "#000000")),
+		run("ab", ul("#fefdfb", "0")),
+		run("ab", proto.Style{Fg: "#fefdfb", Bg: "0", UnderlineColor: "#010203", Attrs: 124, Underline: proto.UnderlineDashed}),
+		run("ab", proto.Style{}),
+	}
+	if got := snapshot(e).Lines[0]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
 	}
 }
 
