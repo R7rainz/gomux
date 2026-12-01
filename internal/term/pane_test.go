@@ -396,6 +396,19 @@ func TestPaneKeepsLastScreenAfterExit(t *testing.T) {
 	})
 }
 
+// Nothing shows scrollback yet, so a pane mustn't keep it: x/vt's default of
+// 10,000 lines takes about 250 MB in a wide pane.
+func TestPaneKeepsNoScrollback(t *testing.T) {
+	p := shPane(t, `i=0; while [ $i -lt 2000 ]; do i=$((i+1)); echo line $i; done; exec sleep 100`)
+	waitScreen(t, p, "line 2000")
+	p.mu.Lock()
+	n := p.emu.ScrollbackLen()
+	p.mu.Unlock()
+	if n > 1 {
+		t.Fatalf("%d lines of scrollback, want at most 1", n)
+	}
+}
+
 func TestStartPaneRefusesBadSpecs(t *testing.T) {
 	cases := map[string]Spec{
 		"output set":         {Path: "/bin/sh", Cols: 80, Rows: 24, Output: io.Discard},

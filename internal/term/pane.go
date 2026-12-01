@@ -37,6 +37,9 @@ func StartPane(s Spec) (*Pane, error) {
 		return nil, err
 	}
 	p := &Pane{emu: vt.NewEmulator(s.Cols, s.Rows), changed: make(chan struct{}, 1)}
+	// shortcut: one line of scrollback (x/vt ignores 0), since nothing can show
+	// it yet; Phase 5 sets the configured size (general.scrollback).
+	p.emu.SetScrollbackSize(1)
 	// Mode changes, including the ones a full reset (ESC c) makes, all go
 	// through these callbacks, which run inside emulator calls, under p.mu.
 	p.emu.SetCallbacks(vt.Callbacks{
