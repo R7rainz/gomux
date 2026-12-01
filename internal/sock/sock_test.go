@@ -240,3 +240,32 @@ func TestConcurrentListenHasOneWinner(t *testing.T) {
 	}
 	c.Close()
 }
+
+// A lock held too long (in a GOMUX_SOCKET directory others can write to,
+// another user can hold it forever) must make start-up fail, not hang.
+func TestLockGivesUpOnAHeldLock(t *testing.T) {
+	defer func(d time.Duration) { lockWait = d }(lockWait)
+	lockWait = 100 * time.Millisecond
+	path := filepath.Join(testutil.SocketDir(t), "s.sock.lock")
+	unlock, err := lock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	result := make(chan error, 1)
+	go func() {
+		u, err := lock(path)
+		if err == nil {
+			u()
+		}
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "held") {
+			t.Fatalf("got %v, want an error that the lock is held", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("lock waited forever for a held lock")
+	}
+}

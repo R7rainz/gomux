@@ -118,26 +118,44 @@ func ensurePrivateDir(dir string, uid int) error {
 	return nil
 }
 
+// lockWait bounds how long a server waits for another one starting up.
+var lockWait = 10 * time.Second
+
 // lock takes an exclusive lock on the file at path, created 0600, and returns
 // the function that releases it. The kernel releases it too if the holder
 // dies. The file stays: removing it would let a later process lock a new file
 // while another still holds the old one.
+//
+// A server holds it only for a moment, so a lock held for lockWait means
+// something is wrong, and so does a lock file of another user's: in a
+// GOMUX_SOCKET directory others can write to, they could hold it forever.
 func lock(path string) (unlock func(), err error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("start-up lock: %w", err)
 	}
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if err != syscall.EINTR {
-			break
-		}
-	}
+	fi, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf("start-up lock %s: %w", path, err)
+		return nil, fmt.Errorf("start-up lock: %w", err)
 	}
-	return func() { f.Close() }, nil // closing the file releases the lock
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Uid != uint32(os.Getuid()) {
+		f.Close()
+		return nil, fmt.Errorf("start-up lock %s belongs to another user; remove it or set GOMUX_SOCKET elsewhere", path)
+	}
+	for deadline := time.Now().Add(lockWait); ; time.Sleep(10 * time.Millisecond) {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		switch {
+		case err == nil:
+			return func() { f.Close() }, nil // closing the file releases the lock
+		case err != syscall.EWOULDBLOCK && err != syscall.EINTR:
+			f.Close()
+			return nil, fmt.Errorf("start-up lock %s: %w", path, err)
+		case time.Now().After(deadline):
+			f.Close()
+			return nil, fmt.Errorf("start-up lock %s has been held for over %v by another process", path, lockWait)
+		}
+	}
 }
 
 // clearStale makes path free to bind: nothing there is fine, a live server is
