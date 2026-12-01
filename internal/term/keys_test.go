@@ -1,6 +1,7 @@
 package term
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"unicode"
@@ -19,13 +20,17 @@ type keyboard struct{ e *vt.Emulator }
 func newKeyboard() keyboard { return keyboard{vt.NewEmulator(80, 24)} }
 
 func (kb keyboard) typed(k proto.Key) string {
+	const end = "\xff" // never in UTF-8, so never part of what a key types
 	done := make(chan struct{})
-	go func() { sendKey(kb.e, k); close(done) }()
-	// sendKey makes exactly one pipe write, even an empty one.
+	go func() { sendKey(kb.e, k); kb.e.SendText(end); close(done) }()
+	var out []byte
 	buf := make([]byte, 64)
-	n, _ := kb.e.Read(buf)
+	for !bytes.HasSuffix(out, []byte(end)) {
+		n, _ := kb.e.Read(buf)
+		out = append(out, buf[:n]...)
+	}
 	<-done
-	return string(buf[:n])
+	return strings.TrimSuffix(string(out), end)
 }
 
 // clientKey is k as a client reports it with key disambiguation on: text only
