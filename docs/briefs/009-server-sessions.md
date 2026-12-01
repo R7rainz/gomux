@@ -263,7 +263,7 @@ So when `gomux kill-server` returns, every pane's process group has been killed.
 - [x] CLAUDE.md updated (see Design)
 - [x] `go test -race ./...` and `govulncheck ./...` pass; the race tests also pass under load
 - [x] `/security-review` and `/code-review` findings fixed or rejected with a reason here
-- [ ] CI green; merged with Rebase and merge
+- [x] CI green; merged with Rebase and merge (PR #6)
 
 ## Open questions
 
