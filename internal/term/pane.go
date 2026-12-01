@@ -3,7 +3,6 @@ package term
 import (
 	"errors"
 	"image/color"
-	"io"
 	"os"
 	"reflect"
 	"strconv"
@@ -60,12 +59,7 @@ func StartPane(s Spec) (*Pane, error) {
 	}
 	p.t = t
 	go p.drainReplies()
-	go func() {
-		<-t.Done()
-		// Ends drainReplies. Not emu.Close: in x/vt v0.1.0 it races with a
-		// concurrent Read (CLAUDE.md §6.3).
-		_ = p.emu.InputPipe().(io.Closer).Close()
-	}()
+	go func() { <-t.Done(); _ = p.emu.Close() }() // ends drainReplies
 	return p, nil
 }
 
