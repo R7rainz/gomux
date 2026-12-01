@@ -119,6 +119,10 @@ func TestKeysTypeWhatXtermSends(t *testing.T) {
 		{"ctrl+a on azerty keeps the layout's a", proto.Key{Code: 'a', Mod: ctrl, Base: 'q'}, "\x01"},
 		{"ctrl+shift+russian es with base c", proto.Key{Code: 'с', Mod: ctrl | shift, Base: 'c'}, "\x03"},
 		{"alt+shift+1 with shifted", proto.Key{Code: '1', Mod: alt | shift, Shifted: '!'}, "\x1b!"},
+		// ASCII keys keep their own meaning on any layout: on AZERTY, ' sits
+		// where 4 is on US, and ctrl+4 would be ^\ (SIGQUIT).
+		{"ctrl+apostrophe on azerty stays itself", proto.Key{Code: '\'', Mod: ctrl, Base: '4'}, "'"},
+		{"ctrl+russian ha with base [ sends esc", proto.Key{Code: 'х', Mod: ctrl, Base: '['}, "\x1b"},
 		{"alt+shift+1 without shifted", proto.Key{Code: '1', Mod: alt | shift}, "\x1b1"},
 	}
 	kb := newKeyboard()
