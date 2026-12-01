@@ -131,8 +131,9 @@ func (p *Pane) Paste(text string) error {
 	}
 	// A barrier: the reply drain takes this empty pipe write only after it has
 	// handed everything written before it to the Term, so the paste can't
-	// overtake keys still on their way.
-	p.emu.SendText("")
+	// overtake keys still on their way. Written to the pipe itself, since
+	// x/vt v0.1.1's SendText skips empty writes.
+	_, _ = p.emu.InputPipe().Write(nil)
 	_, err := p.t.Write([]byte(text))
 	return err
 }
