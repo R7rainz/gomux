@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/R7rainz/gomux/internal/testutil"
 )
@@ -147,4 +149,94 @@ func TestDialAndPeer(t *testing.T) {
 	if uid, pid, err := Peer(sc); err != nil || uid != uint32(os.Getuid()) || pid != os.Getpid() {
 		t.Fatalf("server sees uid=%d pid=%d err=%v", uid, pid, err)
 	}
+}
+
+// A server between bind and listen refuses connections, just like a stale
+// socket. Holding the start-up lock across that window is what keeps a
+// second server from deleting the first one's socket and orphaning it.
+func TestListenWaitsForAServerStartingUp(t *testing.T) {
+	path := filepath.Join(testutil.SocketDir(t), "s.sock")
+	unlock, err := lock(path + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Bind(fd, &syscall.SockaddrUnix{Name: path}); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+
+	result := make(chan error, 1)
+	go func() {
+		ln, err := Listen(path, false)
+		if err == nil {
+			ln.Close()
+		}
+		result <- err
+	}()
+	// Observation window: Listen must neither return nor touch the socket
+	// while the starting server holds the lock.
+	select {
+	case err := <-result:
+		t.Fatalf("Listen returned %v while another server was starting", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the starting server's socket is gone: %v", err)
+	}
+
+	if err := syscall.Listen(fd, 1); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if err := <-result; !errors.Is(err, ErrRunning) {
+		t.Fatalf("got %v, want ErrRunning", err)
+	}
+}
+
+// Many servers starting at once: exactly one wins, and its socket answers.
+func TestConcurrentListenHasOneWinner(t *testing.T) {
+	path := filepath.Join(testutil.SocketDir(t), "s.sock")
+	const n = 20
+	type result struct {
+		ln  *net.UnixListener
+		err error
+	}
+	results := make(chan result, n)
+	start := make(chan struct{})
+	for range n {
+		go func() {
+			<-start
+			ln, err := Listen(path, false)
+			results <- result{ln, err}
+		}()
+	}
+	close(start)
+	var winners []*net.UnixListener
+	for range n {
+		r := <-results
+		switch {
+		case r.err == nil:
+			winners = append(winners, r.ln)
+		case !errors.Is(r.err, ErrRunning):
+			t.Errorf("a losing server got %v, want ErrRunning", r.err)
+		}
+	}
+	defer func() {
+		for _, ln := range winners {
+			ln.Close()
+		}
+	}()
+	if len(winners) != 1 {
+		t.Fatalf("%d servers listen, want 1", len(winners))
+	}
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("the winner's socket doesn't answer: %v", err)
+	}
+	c.Close()
 }

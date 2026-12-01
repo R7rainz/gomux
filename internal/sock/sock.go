@@ -24,12 +24,22 @@ var (
 // Listen creates the server socket at path, mode 0600. With ownDir, the
 // socket's directory is created (0700) or must already be a private
 // directory of this user. A stale socket left by a dead server is removed.
+//
+// It holds the start-up lock (path + ".lock") throughout: a server between
+// bind and listen refuses connections just as a stale socket does, so without
+// it a second server starting at the same time would remove the first one's
+// socket and leave that server running unreachable.
 func Listen(path string, ownDir bool) (*net.UnixListener, error) {
 	if ownDir {
 		if err := ensurePrivateDir(filepath.Dir(path), os.Getuid()); err != nil {
 			return nil, err
 		}
 	}
+	unlock, err := lock(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := clearStale(path); err != nil {
 		return nil, err
 	}
@@ -106,6 +116,28 @@ func ensurePrivateDir(dir string, uid int) error {
 		return fmt.Errorf("%s has permissions %#o, but must be private to you; run: chmod 700 %s", dir, perm, dir)
 	}
 	return nil
+}
+
+// lock takes an exclusive lock on the file at path, created 0600, and returns
+// the function that releases it. The kernel releases it too if the holder
+// dies. The file stays: removing it would let a later process lock a new file
+// while another still holds the old one.
+func lock(path string) (unlock func(), err error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("start-up lock: %w", err)
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("start-up lock %s: %w", path, err)
+	}
+	return func() { f.Close() }, nil // closing the file releases the lock
 }
 
 // clearStale makes path free to bind: nothing there is fine, a live server is
