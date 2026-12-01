@@ -10,26 +10,65 @@ A pane behaves like your own terminal: it runs your shell, as you, with your env
 
 ## Status
 
-**Pre-alpha: a single pane works, and nothing is released yet.** Progress is in [CLAUDE.md](CLAUDE.md#2-current-state) and the plan in its [roadmap](CLAUDE.md#9-roadmap).
+**Pre-alpha: a single pane works, and nothing is released yet.** The design and the full plan are in [CLAUDE.md](CLAUDE.md), and each change has its brief in [docs/briefs](docs/briefs).
 
-What works today:
-- `gomux new [name] [-c dir]` starts the server if none is running, and turns your terminal into a session running your shell.
-  - Type, paste and resize as usual. nvim, btop, lazygit and fish run inside.
-  - When the shell exits, gomux prints `[exited]` and gives your terminal back as it was.
-- `gomux ls` lists sessions, and `gomux kill-server` stops the server and every session.
+### Progress to v0.1.0
 
-Not yet:
-- **`attach` and `detach`,** coming next. A session keeps running when you close its terminal, but there is no way back to it yet; `gomux kill-server` ends it.
-- **Everything else on the roadmap:** windows and splits, scrollback, the mouse, config files and project workspaces.
+The first release is for daily use.
 
-Try it from a clone:
+```
+████████░░░░░░░░░░░░  41%   7 of 17 features
+```
+
+- [x] Server: starts on demand, private socket, versioned handshake, graceful shutdown
+- [x] `gomux new`: a session running your shell, shown in your terminal
+- [x] `gomux ls` and `gomux kill-server`
+- [x] Sessions keep running when you close the terminal
+- [ ] `gomux attach` and detaching (prefix, then `d`)
+- [ ] `gomux kill` and `gomux rename`
+- [x] Terminal emulation: 256 colors and truecolor, alternate screen, cursor, wide characters
+- [x] Any shell: sh, dash, bash, zsh, fish and nushell, tested in CI
+- [ ] Full-screen apps: vim, nvim, htop, lazygit and btop. nvim and btop pass automated checks; a check by hand in a real terminal is pending.
+- [x] Your terminal comes back as it was when gomux exits or its server goes away
+- [ ] Windows: create, close, switch, rename
+- [ ] Panes: split, close, move between, resize, zoom
+- [ ] Scrollback, with keyboard and mouse scrolling
+- [ ] Mouse: click to focus, wheel to scroll, passed through to apps that use it
+- [ ] Status bar with the session name and window list
+- [ ] Prefix keybindings
+- [ ] A TOML config file, validated
+
+### Roadmap
+
+| Phase | Progress | |
+|---|---|---|
+| 0. Repo hygiene | `██████████` 100% | done |
+| Prototype spike | `██████████` 100% | done |
+| 1. Foundation: protocol, socket, server | `██████████` 100% | done |
+| 2. Terminal engine: PTY, emulator, first client | `██████████` 100% | done: 6 of 6 |
+| 3. Sessions | `█████░░░░░` 50% | next: 5 of 10, with `attach`, `detach`, `kill`, `rename` and the detach key to go |
+| 4. Windows and panes, then **v0.1.0** | `░░░░░░░░░░` 0% | |
+| 5. Terminal reliability: scrollback, copy mode | `░░░░░░░░░░` 0% | |
+| 6. Configuration and project workspaces | `░░░░░░░░░░` 0% | |
+| 7. Built-in plugins: git, system monitor, docker, tasks | `░░░░░░░░░░` 0% | |
+| 8. External plugins | `░░░░░░░░░░` 0% | |
+| 9. Polish | `░░░░░░░░░░` 0% | |
+
+These are updated as each work item lands. The details are in [CLAUDE.md §2](CLAUDE.md#2-current-state) and [§9](CLAUDE.md#9-roadmap).
+
+### Try it
+
+From a clone:
 
 ```sh
 go install ./cmd/gomux
-gomux new
+gomux new            # or: gomux new api -c ~/code/api
 ```
 
+Type, paste and resize as usual. When the shell exits, gomux prints `[exited]` and gives your terminal back as it was.
+
 Good to know:
+- **There's no way back to a session yet.** A session keeps running when you close its terminal, but reattaching comes with `attach`, next. Until then, `gomux kill-server` ends it.
 - **Stopping the server** (`gomux kill-server`, or its last session ending) hangs up every program in its panes, as closing a terminal window does. Programs started with `nohup` or `setsid` survive.
 - **On macOS 27,** quitting your terminal app with Cmd-Q may stop the gomux server and its sessions, as it does tmux's. If it does, allow your terminal app under System Settings → General → Login Items & Extensions → Background app activity.
 
