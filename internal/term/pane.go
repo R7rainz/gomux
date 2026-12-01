@@ -2,7 +2,6 @@ package term
 
 import (
 	"errors"
-	"fmt"
 	"image/color"
 	"io"
 	"os"
@@ -197,6 +196,7 @@ func lineAt(e *vt.Emulator, y, cols int) proto.Line {
 	l := proto.Line{}
 	var text strings.Builder
 	var st proto.Style
+	var last uv.Style // the emulator's style that st was converted from
 	flush := func() {
 		if text.Len() > 0 {
 			l = append(l, proto.Run{Text: text.String(), Style: st})
@@ -211,11 +211,14 @@ func lineAt(e *vt.Emulator, y, cols int) proto.Line {
 		if c.Width == 0 {
 			continue // the second column of a wide character
 		}
-		// Compare converted styles: x/vt's Style.Equal matches colors by RGB, so
-		// palette 9, palette 196 and #ff0000 would merge into one run.
-		if s := styleOf(&c.Style); s != st {
-			flush()
-			st = s
+		// Converting is the costly part of a snapshot, and most cells repeat
+		// their neighbor's style.
+		if !sameStyle(&c.Style, &last) {
+			last = c.Style
+			if s := styleOf(&c.Style); s != st {
+				flush()
+				st = s
+			}
 		}
 		if c.Content == "" {
 			text.WriteByte(' ')
@@ -232,6 +235,25 @@ func lineAt(e *vt.Emulator, y, cols int) proto.Line {
 		}
 	}
 	return l
+}
+
+// sameStyle reports whether a and b are certainly the same style. Not x/vt's
+// Style.Equal: it matches colors by RGB, so palette 9, palette 196 and
+// #ff0000 would merge into one run.
+func sameStyle(a, b *uv.Style) bool {
+	return a.Attrs == b.Attrs && a.Underline == b.Underline &&
+		sameColor(a.Fg, b.Fg) && sameColor(a.Bg, b.Bg) && sameColor(a.UnderlineColor, b.UnderlineColor)
+}
+
+// sameColor compares the color types x/vt stores. == panics on a type that
+// can't be compared, and a panic here would stop the server, so any other
+// type counts as different, which only costs a conversion.
+func sameColor(a, b color.Color) bool {
+	switch a.(type) {
+	case nil, ansi.BasicColor, ansi.IndexedColor, color.RGBA, color.CMYK, color.Alpha16:
+		return a == b
+	}
+	return false
 }
 
 func styleOf(s *uv.Style) proto.Style {
@@ -261,8 +283,9 @@ func colorOf(c color.Color) proto.Color {
 	case ansi.IndexedColor:
 		return proto.Color(strconv.Itoa(int(c)))
 	default:
-		r, g, b, _ := c.RGBA()
-		return proto.Color(fmt.Sprintf("#%02x%02x%02x", r>>8, g>>8, b>>8))
+		r, g, b, _ := c.RGBA() // 16 bits per channel
+		const hex = "0123456789abcdef"
+		return proto.Color([]byte{'#', hex[r>>12], hex[r>>8&15], hex[g>>12], hex[g>>8&15], hex[b>>12], hex[b>>8&15]})
 	}
 }
 
