@@ -195,6 +195,8 @@ func TestSessionWireFormat(t *testing.T) {
 		{SessionInfo{Name: "api", Created: time.Date(2026, 11, 26, 10, 32, 0, 0, time.UTC), Attached: 1}, `{"name":"api","created":"2026-11-26T10:32:00Z","attached":1}`},
 		{Key{Code: 'a', Text: "a"}, `{"code":97,"text":"a"}`},
 		{Key{Code: 0x110001, Mod: 5}, `{"code":1114113,"mod":5}`},
+		{Key{Code: 'с', Mod: 4, Base: 'c'}, `{"code":1089,"mod":4,"base":99}`},
+		{Key{Code: '1', Mod: 3, Shifted: '!'}, `{"code":49,"mod":3,"shifted":33}`},
 		{Paste{Text: "x"}, `{"text":"x"}`},
 		{Size{Cols: 100, Rows: 30}, `{"cols":100,"rows":30}`},
 	}

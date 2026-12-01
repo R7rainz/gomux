@@ -116,6 +116,10 @@ type Key struct {
 	Code rune   `json:"code"`
 	Text string `json:"text,omitempty"` // what the key types, if anything
 	Mod  uint16 `json:"mod,omitempty"`
+	// From terminals that report alternate keys (the kitty keyboard
+	// protocol); zero otherwise.
+	Shifted rune `json:"shifted,omitempty"` // the key with shift, e.g. '!' for shift+1
+	Base    rune `json:"base,omitempty"`    // the key on a US layout, e.g. 'c' for the Russian 'с'
 }
 
 // Paste is the payload of input.paste.
