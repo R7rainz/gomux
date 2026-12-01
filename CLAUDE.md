@@ -28,7 +28,6 @@ It works over SSH if installed on the remote host, but SSH use does not drive de
     - Ctrl on non-Latin layouts and Alt+Shift+digit: the `gomux new` item.
   - **Scrollback and search:** gomux's own, in Phase 5.
   - **Mouse:** the windows-and-panes item.
-  - **Output speed:** about 6–8 MB/s of scrolling output, against hundreds in a bare terminal. `x/vt` v0.1.1 takes about 92 MB/s; the `x/vt` upgrade item adopts it (§7).
   - **Images:** a non-goal (§5).
 
 **The design must serve these workflows:**
@@ -54,8 +53,9 @@ Phase 2 has started:
 - **Item 008** added server-side screen state: `term.Pane` attaches an `x/vt` emulator to a `Term`, answers terminal queries, takes key and paste events, and returns screen snapshots (`proto.Screen`). The installed-shell test matrix runs in CI.
 - **Item 009** added sessions to the server. `session.new` starts the client's login shell in a one-pane session and attaches the connection, which then receives the pane's screens and sends keys, pastes and resizes. The server stops when its last session ends, and `ls` shows each session's creation time and attachment.
 - **Item 010** made screen snapshots about 8× cheaper, stopped panes from keeping scrollback nothing can show, and recorded that a pane must behave like the bare terminal (§1).
+- **Item 011** upgraded `x/vt` to v0.1.1. 100 MB of scrolling output through a pane takes 3.5 s instead of 15.2 s, about what the program producing it needs, which closed the output-speed gap (§1).
 
-Nothing draws a pane yet, and the server is started by hand. Next: the `x/vt` upgrade item (v0.1.1, §7), then the `gomux new` item (server autostart, the `gomux new` command, and a client that draws the pane), then the terminal-colors item (§6.6).
+Nothing draws a pane yet, and the server is started by hand. Next: the `gomux new` item (server autostart, the `gomux new` command, and a client that draws the pane), then the terminal-colors item (§6.6).
 
 ## 3. Commands
 
@@ -213,7 +213,7 @@ Dependencies point one way: `client → proto, sock, config`; `server → proto,
 - **Each pane's emulator** (`term.Pane`, item 008) is a plain `vt.Emulator` behind one mutex. Output from the reader, key and paste events, resize and snapshots all take it, so a snapshot is one consistent moment. `vt.SafeEmulator` was rejected: it locks per call (a 2,000-cell snapshot could catch a half-updated line) and its `Read` checks an unsynchronized flag.
 - **Each pane's emulator reply pipe** (`x/vt`): query replies and encoded input both come out of `emu.Read`, an `io.Pipe` that blocks the emulator until someone reads. One goroutine per pane (the reply drain) hands them to `Term.Write`. Two caveats found in the spike, both handled:
   - Replies are written while the emulator's lock is held. If the app stops reading its input and the PTY's input buffer fills, a drain that wrote to the PTY would block, and with it the pane's emulator writes and screen reads. `Term.Write` never blocks (its queue is capped at 1 MiB), and once the queue is full the drain drops the bytes, so a stuck app stalls only its own input. `TestStuckProgramDoesNotStallScreen` guards this.
-  - In `x/vt` v0.1.0, `Close()` races with a concurrent `Read` (an unsynchronized flag, found with the race detector). The emulator's `Close` is never called. When the `Term` is done, a goroutine closes `emu.InputPipe()` instead, which ends the drain.
+  - In `x/vt` v0.1.0, `Close()` raced with a concurrent `Read` (an unsynchronized flag, found with the race detector), so gomux closed `emu.InputPipe()` directly instead. v0.1.1 made the flag atomic. When the `Term` is done, a goroutine now calls the emulator's `Close`, which ends the drain (item 011).
 - **Each pane's forwarder** (server, item 009) waits on the pane's `Changed()` and `Done()` and passes both to the loop.
   - After passing a change it sleeps 1/60 s, and changes meanwhile collapse into the one waiting signal. That is the whole render tick: a pane costs at most about 60 screens a second, so `cat bigfile` can't flood the socket.
   - Typing echoes without delay, and an idle pane costs nothing: there is no ticker.
@@ -260,7 +260,7 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
     - `x/vt` answers OSC 10/11 queries with white on black, so apps pick dark-background colors even in a light terminal. Fix: the client reports the outer terminal's colors and the server sets them as the emulator's defaults.
     - Default colors an app *sets* with OSC 10/11 (theme scripts such as base16-shell) aren't in snapshots: unstyled cells go out as the default (`""`). Fix: send the pane's default colors in `proto.Screen`.
 - **Resize:** client SIGWINCH → `resize` message → server recomputes the layout → per pane, `pty.Setsize` (the kernel delivers SIGWINCH to the pane's foreground process group), then emulator resize. Both happen under the pane's lock, which the app's output also needs, so its redraw lands in an emulator that already has the new size; a resize the PTY refuses changes nothing (`Pane.Resize`). With several clients on one session, the most recently active client's size wins.
-- **Paste** (`Pane.Paste`): bracketed if the app turned that on, with ESC and C1 controls removed from the text so it can't close the bracket early and run the rest as typed input. Line breaks are sent as CR, which is what Enter sends, as real terminals and tmux do. A paste goes to the `Term` in one `Write`, so it is accepted or refused whole (never cut, never missing its closing bracket), and an empty write through the reply pipe first keeps it in order with keys.
+- **Paste** (`Pane.Paste`): bracketed if the app turned that on, with ESC and C1 controls removed from the text so it can't close the bracket early and run the rest as typed input. Line breaks are sent as CR, which is what Enter sends, as real terminals and tmux do. A paste goes to the `Term` in one `Write`, so it is accepted or refused whole (never cut, never missing its closing bracket), and an empty write through the reply pipe first keeps it in order with keys. That write goes to the pipe itself: `x/vt` v0.1.1's `SendText` skips empty writes, and a paste then overtook keys typed just before it (item 011; `TestPasteKeepsOrderWithKeys`).
 - **Pane exit:** when the pane's *main* program exits, the pane closes, along with its window or session if it was the last one.
   - Its last output is drained for up to 200 ms. The pane doesn't wait for background jobs that still hold the PTY.
   - Those jobs get whatever the shell does on exit, the same as closing a terminal window (zsh and fish hang them up; bash only with `huponexit`).
@@ -289,12 +289,19 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
   - The client receives Bubble Tea v2's key, paste and mouse events. Prefix and bound keys become commands.
   - Everything else goes to the server as events: key events (code, text, modifiers), paste text, and mouse events translated to pane coordinates.
   - The server feeds them to the pane's emulator (`SendKey`, `Paste`, `SendMouse`), which encodes them according to the modes the app turned on: application cursor keys, bracketed paste, mouse modes. Only the emulator knows those modes, so encoding has to happen next to it.
-  - **Keys are first reduced to what xterm sends** (`internal/term/keys.go`, item 009). Clients report combinations such as Shift+Enter, Ctrl+Shift+A and Ctrl+Left as distinct keys (Bubble Tea turns on key disambiguation), and `x/vt` sends nothing for combinations it has no legacy encoding for. So Shift+Enter sends Enter, Ctrl+Shift+A sends Ctrl+A, and the pane encodes modified cursor, editing and function keys in xterm's `CSI 1;m` form itself. `TestEveryKeyCombinationTypesSomething` checks every common key with every Shift/Ctrl/Alt combination.
+  - **Keys are first reduced to what xterm sends** (`internal/term/keys.go`, item 009). Clients report combinations such as Shift+Tab, Alt+Ctrl+Backspace and Ctrl+2 as distinct keys (Bubble Tea turns on key disambiguation).
+    - **`x/vt` v0.1.1 encodes some of them itself** (item 011): modified cursor, editing and function keys in xterm's `CSI 1;m` form, Shift+Enter, and Ctrl+Shift+letter.
+    - **`keys.go` handles the rest,** which `x/vt` would send nothing or the wrong thing for:
+      - Shift and Ctrl on Tab, Backspace and Escape (Shift+Tab is back-tab), and Alt+Ctrl+Backspace (`ESC ^H`);
+      - Ctrl with digits and `/` (xterm's control codes);
+      - numpad keys with Num Lock off, and lock-key bits;
+      - keys legacy terminals lack, such as F13, which type nothing instead of U+FFFD.
+    - `TestEveryKeyCombinationTypesSomething` checks every common key with every Shift/Ctrl/Alt combination, and `TestKeysTypeWhatXtermSends` pins the bytes.
   - **Mouse events** come with the windows-and-panes item, which first uses the mouse itself (focus, wheel). Forwarding them means capturing the mouse, which turns off the outer terminal's own text selection, so item 009's review moved them there.
   - Pressing the prefix twice sends it through literally. Mouse events reach the app only if it enabled mouse mode; otherwise gomux uses them for focus and scrolling.
   - Keep the ESC/alt disambiguation delay short (≤25 ms by default); tmux's 500 ms default is a well-known vim annoyance.
 - **Rejected: raw stdin pass-through.** The outer terminal encodes keys according to *its* modes, not the inner app's. Arrows in vim, paste markers and mouse coordinates would all need translating, which means re-implementing what the emulator already does.
-- **Known limit:** `x/vt` v0.1.0 encodes keys the legacy way only. The kitty keyboard protocol is an upstream TODO (see "Later" in §5).
+- **Known limit:** `x/vt` v0.1.1 encodes keys the legacy way only, plus xterm's modified-key form. The kitty keyboard protocol is an upstream TODO (see "Later" in §5).
 
 ### 6.8 IPC protocol (`internal/proto`)
 
@@ -433,7 +440,7 @@ type Plugin interface {
 | Need | Choice | Why / notes |
 |---|---|---|
 | PTY | `github.com/creack/pty` v1.1.24 | De facto standard, pure Go, Linux/macOS/BSD. No Windows, which matches the non-goal. Its `v2` tag (2023) never became a release; v1 is the maintained line.<br>The master is opened per OS: through Go's poller on Linux (closing it wakes a blocked reader), but as a blocking descriptor on macOS (closing it is postponed while a read is pending). That's why panes are killed by process-group signals (§6.6). |
-| VT emulation | `github.com/charmbracelet/x/vt` v0.1.0 | **Chosen by the prototype spike (item 002); added in item 008.** Brings in `ultraviolet`, `x/ansi` and a few small indirect modules, all pure Go. MIT, maintained by Charm, and shares its cell model (`ultraviolet`, `x/ansi`) with Bubble Tea v2.<br>• Passed every headless fixture: truecolor, alternate screen, scroll regions, wide characters and emoji, replies to DA, cursor-position and OSC 11 queries.<br>• Passed both security fixtures: it ignores title reports and clipboard reads.<br>• Encodes keys, paste and mouse by the app's modes.<br>• Worked with sh, dash, bash, zsh, fish, vim, nvim, lazygit, btop and less.<br>Caveats are in §6.3. Measured in item 010:<br>• v0.1.0 takes about 6–8 MB/s of scrolling output: ultraviolet's `Buffer.DeleteLineArea` scrolls by copying every cell instead of moving whole lines.<br>• v0.1.1 (2026-11-30) moves whole lines and takes about 92 MB/s. It also encodes modified keys itself, which overlaps `internal/term/keys.go`. The `x/vt` upgrade item adopts it.<br>• Both versions give the alternate screen its own scrollback with no API to turn it off (§6.6).<br>• Each emulator reserves a 4 MB buffer for OSC and DCS payloads, which also caps their size. Its pages are never touched, so it counts against the heap but not real memory (0.65 MB resident per 80×24 emulator). Rejected: `vito/midterm` (breaks on emoji, doesn't answer OSC 11, has no key encoder, not goroutine-safe) and `hinshun/vt10x` (unmaintained since 2022). |
+| VT emulation | `github.com/charmbracelet/x/vt` v0.1.1 | **Chosen by the prototype spike (item 002); added in item 008; v0.1.1 since item 011.** Brings in `ultraviolet`, `x/ansi` and a few small indirect modules, all pure Go. MIT, maintained by Charm, and shares its cell model (`ultraviolet`, `x/ansi`) with Bubble Tea v2.<br>• Passed every headless fixture: truecolor, alternate screen, scroll regions, wide characters and emoji, replies to DA, cursor-position and OSC 11 queries.<br>• Passed both security fixtures: it ignores title reports and clipboard reads.<br>• Encodes keys, paste and mouse by the app's modes.<br>• Worked with sh, dash, bash, zsh, fish, vim, nvim, lazygit, btop and less.<br>Caveats are in §6.3. Measured in items 010 and 011:<br>• v0.1.0 took about 6–8 MB/s of scrolling output: ultraviolet's `Buffer.DeleteLineArea` scrolls by copying every cell instead of moving whole lines.<br>• v0.1.1 (2026-11-30) moves whole lines and takes about 92 MB/s. 100 MB through a real 200×50 pane takes 3.5 s instead of 15.2 s, about what the program producing it needs on its own. It also encodes modified keys itself (§6.7).<br>• Item 011 reviewed v0.1.1's whole diff before adopting it, one day after its release: same license and dependencies, and upstream's randomized test checks its fast paths against the plain code.<br>• v0.1.1 keeps up to 4,096 grapheme clusters per emulator in a cache, each at most one 32 KB PTY read (§13).<br>• Both versions give the alternate screen its own scrollback with no API to turn it off (§6.6).<br>• Each emulator reserves a 4 MB buffer for OSC and DCS payloads, which also caps their size. Its pages are never touched, so it counts against the heap but not real memory (0.65 MB resident per 80×24 emulator). Rejected: `vito/midterm` (breaks on emoji, doesn't answer OSC 11, has no key encoder, not goroutine-safe) and `hinshun/vt10x` (unmaintained since 2022). |
 | Client UI | `charm.land/bubbletea/v2` v2.1.1 + `charm.land/lipgloss/v2` v2.1.1 | **v2 chosen by the spike;** v1 has had no release since September 2025. Its `View` is declarative (alternate screen, cursor position and shape, mouse mode), and its key events convert directly into the emulator's. Import from `charm.land/...`. Lipgloss v2's `Width`/`Height` include the border. Bubble Tea is for the interface only, not PTYs or emulation. |
 | Peer credentials | `golang.org/x/sys` v0.50.0 | Added in item 004. The Go team's own pure-Go extension of `syscall` (no cgo), already pulled in indirectly by Bubble Tea. The standard library has no peer-credential call on macOS. |
 | Config | `github.com/BurntSushi/toml` | `MetaData.Undecoded()` provides unknown-key warnings. |
@@ -492,7 +499,7 @@ This is the spec's phase order with four deliberate changes, marked ⚠. Each ph
    - ✓ Server-side screen state and the shell matrix (§8) in CI: item 008 (`term.Pane`, `proto.Screen`).
    - ✓ Sessions in the server (`session.new`, screen streaming, input events): item 009, split from the `gomux new` item at review.
    - ✓ Cheaper snapshots and no unused scrollback: item 010.
-   - The `x/vt` upgrade item: v0.1.1's faster scrolling, with `keys.go` reconciled with its new key encoding.
+   - ✓ `x/vt` v0.1.1, with `keys.go` reconciled with its new key encoding: item 011.
    - A single pane drawn from those snapshots by a client, plus server autostart and the `gomux new` command: the `gomux new` item.
    - Exit: nvim, btop and fish are usable in one pane, resize works, and no zombie processes are left.
    - ⚠ VT emulation moves here from the spec's Phase 5. Splits and reattach both need server-side screen state, so they cannot be built on raw byte forwarding. Phase 5 hardens the emulator.
@@ -506,7 +513,8 @@ This is the spec's phase order with four deliberate changes, marked ⚠. Each ph
    - Scrollback and copy mode with OSC 52; multiple clients.
    - Scrollback memory: `x/vt` keeps scrollback as full rows of 112-byte cells, so 10,000 lines of a 240-column pane take about 270 MB (measured in item 009). Bounded, but worth trimming.
    - Alternate-screen and wide-character edge cases, query replies, focus-event passthrough.
-   - Terminal restoration on crash; throughput (`yes`, large `cat`): `x/vt` v0.1.0 takes about 6–8 MB/s of scrolling output, v0.1.1 about 92 MB/s (item 010, §7).
+   - Terminal restoration on crash; throughput (`yes`, large `cat`): `x/vt` v0.1.1 takes about 92 MB/s of scrolling output, and a pane keeps up with the program writing it (item 011, §7).
+   - Cap the length of grapheme clusters from pane output (§13).
 6. **Configuration and workspaces.**
    - Full TOML schema, validation, reload, keybinding remapping, themes.
    - `.gomux.toml`, `gomux open`, trust, built-in layouts, recent projects.
@@ -631,6 +639,7 @@ Security is checked at fixed points, not when someone remembers.
   - Don't implement reports that echo attacker-controlled text back to the PTY (window and icon title reports).
   - Allow OSC 52 clipboard *writes* only, never clipboard reads.
   - Cap the size of titles and other OSC payloads.
+  - Cap the length of grapheme clusters (Phase 5). Today one can be as long as a 32 KB PTY read. A pane's cells, and `x/vt`'s cache of up to 4,096 clusters, can then hold hundreds of MB from a hostile stream: bounded, but large (item 011).
   - Strip control characters from anything shown in gomux's own UI (titles, status bar).
   - Pasted text loses ESC and C1 controls before it reaches a pane, so it can't end a bracketed paste early. Copy-mode text comes from pane output, so this matters once copy mode exists (`Pane.Paste`, item 008).
 - **`.gomux.toml` from cloned repos.** Commands run only after trust approval, and a changed file needs approval again (§6.10).
