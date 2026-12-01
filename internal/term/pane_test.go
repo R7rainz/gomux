@@ -409,16 +409,25 @@ func TestPaneKeepsLastScreenAfterExit(t *testing.T) {
 	})
 }
 
-// Nothing shows scrollback yet, so a pane mustn't keep it: x/vt's default of
-// 10,000 lines takes about 250 MB in a wide pane.
+// Nothing shows scrollback yet, so a pane mustn't keep it on either screen:
+// x/vt's default of 10,000 lines takes about 250 MB in a wide pane. On the
+// alternate screen, scrolling and clearing (vim, less) would fill it.
 func TestPaneKeepsNoScrollback(t *testing.T) {
-	p := shPane(t, `i=0; while [ $i -lt 2000 ]; do i=$((i+1)); echo line $i; done; exec sleep 100`)
-	waitScreen(t, p, "line 2000")
+	p := shPane(t, `i=0; while [ $i -lt 500 ]; do i=$((i+1)); echo main $i; done
+printf '\033[?1049h'
+i=0; while [ $i -lt 500 ]; do i=$((i+1)); echo alt $i; [ $((i % 100)) = 0 ] && printf '\033[2J'; done
+echo alt done; exec sleep 100`)
+	waitScreen(t, p, "alt done")
 	p.mu.Lock()
-	n := p.emu.ScrollbackLen()
-	p.mu.Unlock()
-	if n > 1 {
-		t.Fatalf("%d lines of scrollback, want at most 1", n)
+	defer p.mu.Unlock()
+	scrs := screens(p.emu)
+	if len(scrs) != 2 {
+		t.Fatalf("reached %d of x/vt's screens, want 2: has its layout changed?", len(scrs))
+	}
+	for i, s := range scrs {
+		if n := s.Scrollback().Len(); n != 0 {
+			t.Errorf("screen %d kept %d lines of scrollback", i, n)
+		}
 	}
 }
 

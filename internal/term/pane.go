@@ -5,9 +5,11 @@ import (
 	"image/color"
 	"io"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
 
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
@@ -37,9 +39,14 @@ func StartPane(s Spec) (*Pane, error) {
 		return nil, err
 	}
 	p := &Pane{emu: vt.NewEmulator(s.Cols, s.Rows), changed: make(chan struct{}, 1)}
-	// shortcut: one line of scrollback (x/vt ignores 0), since nothing can show
-	// it yet; Phase 5 sets the configured size (general.scrollback).
-	p.emu.SetScrollbackSize(1)
+	// shortcut: no scrollback, since nothing can show it; Phase 5 sets the
+	// configured size (general.scrollback). x/vt's SetScrollbackSize can't
+	// do this: it ignores 0, and misses the alternate screen, which would keep
+	// 10,000 lines of what vim and less scroll and clear.
+	p.emu.SetScrollbackSize(1) // in case screens can't reach them
+	for _, scr := range screens(p.emu) {
+		scr.SetScrollback(nil)
+	}
 	// Mode changes, including the ones a full reset (ESC c) makes, all go
 	// through these callbacks, which run inside emulator calls, under p.mu.
 	p.emu.SetCallbacks(vt.Callbacks{
@@ -180,6 +187,21 @@ func (p *Pane) ExitState() *os.ProcessState { return p.t.ExitState() }
 
 // Pid is the program's process ID and process-group ID.
 func (p *Pane) Pid() int { return p.t.Pid() }
+
+// screens returns the emulator's main and alternate screens, which x/vt keeps
+// private, or nil if its layout has changed (TestPaneKeepsNoScrollback fails
+// then).
+func screens(e *vt.Emulator) []*vt.Screen {
+	scrs := reflect.ValueOf(e).Elem().FieldByName("scrs")
+	if scrs.Kind() != reflect.Array || scrs.Type().Elem() != reflect.TypeFor[vt.Screen]() {
+		return nil
+	}
+	out := make([]*vt.Screen, scrs.Len())
+	for i := range out {
+		out[i] = (*vt.Screen)(unsafe.Pointer(scrs.Index(i).UnsafeAddr())) // exact: the type is checked above
+	}
+	return out
+}
 
 func snapshot(e *vt.Emulator) proto.Screen {
 	cols, rows := e.Width(), e.Height()
