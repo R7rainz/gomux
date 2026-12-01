@@ -648,7 +648,7 @@ Every feature, fix or chore is a **work item** with a number and a title. Each o
 3. **Approval.** Only the user approves. Set `Status: Approved` only after they say so explicitly. No code before that.
 4. **Implement** to the brief, committing as in §14. If the design has to change, stop, update the brief, and get the change approved.
 5. **Verify:** the brief's test plan, `go test -race ./...`, and the security checks in §13.
-6. **Close:** set `Status: Done`, record any deviation in the brief, update this file if scope or architecture moved, then push the branch and open the PR (§14).
+6. **Close:** set `Status: Done`, record any deviation in the brief, update this file if scope or architecture moved, update the README's Status section if what users can do changed (asked by the maintainer in item 012), then push the branch and open the PR (§14).
 
 **What a brief must make clear** (the template has a section for each):
 - What the feature does from the user's side, and what it deliberately doesn't.
