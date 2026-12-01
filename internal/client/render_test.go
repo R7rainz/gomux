@@ -1,6 +1,7 @@
 package client
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/R7rainz/gomux/internal/proto"
@@ -50,5 +51,28 @@ func TestRenderJoinsLines(t *testing.T) {
 	}
 	if got := render(proto.Screen{}); got != "" {
 		t.Fatalf("no screen yet: got %q, want nothing", got)
+	}
+}
+
+// busyScreen is 200x50 with a truecolor change every 4 cells, as in the
+// server's BenchmarkSnapshot.
+func busyScreen() proto.Screen {
+	s := proto.Screen{Cols: 200, Rows: 50, Lines: make([]proto.Line, 50)}
+	for y := range 50 {
+		for x := range 50 {
+			s.Lines[y] = append(s.Lines[y], proto.Run{Text: "abcd", Style: proto.Style{
+				Fg: proto.Color(fmt.Sprintf("#%02x%02x00", x*5, y*5)),
+				Bg: proto.Color(fmt.Sprintf("#00%02x%02x", x*5, y*5)),
+			}})
+		}
+	}
+	return s
+}
+
+func BenchmarkRender(b *testing.B) {
+	s := busyScreen()
+	b.ReportAllocs()
+	for b.Loop() {
+		render(s)
 	}
 }
