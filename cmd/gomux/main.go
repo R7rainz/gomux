@@ -275,7 +275,11 @@ func cmdServer(args []string, _ io.Writer) error {
 
 	ln, path, err := listen()
 	if err != nil {
-		if !*foreground { // an autostarted server's stderr is /dev/null
+		switch {
+		case *foreground: // the error goes to stderr
+		case errors.Is(err, sock.ErrRunning): // lost a start-up race; its client uses the winner
+			log.Info("not starting: another server is already running", "socket", path)
+		default: // an autostarted server's stderr is /dev/null
 			log.Error("server failed to start", "err", err)
 		}
 		return err

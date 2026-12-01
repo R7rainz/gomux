@@ -288,3 +288,29 @@ func envWithout(key string) []string {
 	}
 	return env
 }
+
+// Two `gomux new` at once start two servers, and the one that finds the
+// other running exits. That's normal, so it isn't logged as an error.
+func TestALosingServerLogsNoError(t *testing.T) {
+	e := setup(t)
+	first := e.cmd("server", "--foreground")
+	if err := first.Start(); err != nil {
+		t.Fatal(err)
+	}
+	testutil.Eventually(t, 10*time.Second, "the first server's socket", e.socketExists)
+	defer func() { _, _, _ = e.gomux("kill-server"); _ = waitExit(t, first) }()
+
+	state := filepath.Join(e.dir, "state")
+	second := e.cmd("server")
+	second.Env = append(second.Env, "XDG_STATE_HOME="+state)
+	if out, err := second.CombinedOutput(); err == nil {
+		t.Fatalf("a second server ran:\n%s", out)
+	}
+	log, err := os.ReadFile(filepath.Join(state, "gomux", "server.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "level=ERROR") || !strings.Contains(string(log), "already running") {
+		t.Fatalf("server.log:\n%s", log)
+	}
+}
