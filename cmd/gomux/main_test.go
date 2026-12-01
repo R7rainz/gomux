@@ -254,3 +254,37 @@ func TestHangupsHandledNotIgnored(t *testing.T) {
 		t.Fatalf("child ended by %v, want SIGHUP", ee.ProcessState)
 	}
 }
+
+// A server started in the background (autostart) has its stderr on
+// /dev/null, so it must write why it couldn't start to its log.
+func TestServerStartErrorsReachTheLog(t *testing.T) {
+	e := setup(t)
+	run := filepath.Join(e.dir, "run")
+	if err := os.MkdirAll(filepath.Join(run, "gomux"), 0o755); err != nil { // not private: refused
+		t.Fatal(err)
+	}
+	state := filepath.Join(e.dir, "state")
+	c := exec.Command(e.bin, "server")
+	c.Env = append(envWithout("GOMUX_SOCKET"), "XDG_RUNTIME_DIR="+run, "XDG_STATE_HOME="+state)
+	if out, err := c.CombinedOutput(); err == nil {
+		t.Fatalf("the server started in an unsafe directory:\n%s", out)
+	}
+	log, err := os.ReadFile(filepath.Join(state, "gomux", "server.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "server failed to start") || !strings.Contains(string(log), "must be private") {
+		t.Fatalf("server.log doesn't say why the server didn't start:\n%s", log)
+	}
+}
+
+// envWithout is the test's environment without key.
+func envWithout(key string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, key+"=") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}

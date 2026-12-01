@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -180,12 +181,11 @@ func cmdServer(args []string, _ io.Writer) error {
 	}
 	defer closeLog()
 
-	path, ownDir, err := config.SocketPath()
+	ln, path, err := listen()
 	if err != nil {
-		return err
-	}
-	ln, err := sock.Listen(path, ownDir)
-	if err != nil {
+		if !*foreground { // an autostarted server's stderr is /dev/null
+			log.Error("server failed to start", "err", err)
+		}
 		return err
 	}
 	handleHangups()
@@ -193,6 +193,15 @@ func cmdServer(args []string, _ io.Writer) error {
 	defer stop()
 	log.Info("server started", "socket", path, "pid", os.Getpid(), "version", versionString(), "protocol", proto.Version)
 	return server.Serve(ctx, ln, versionString(), log)
+}
+
+func listen() (*net.UnixListener, string, error) {
+	path, ownDir, err := config.SocketPath()
+	if err != nil {
+		return nil, "", err
+	}
+	ln, err := sock.Listen(path, ownDir)
+	return ln, path, err
 }
 
 // handleHangups lets the server outlive the terminal that started it. It
