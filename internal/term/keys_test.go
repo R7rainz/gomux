@@ -125,6 +125,26 @@ func TestKeysTypeWhatXtermSends(t *testing.T) {
 	}
 }
 
+// With application cursor keys on (vim and nvim turn them on), plain arrows
+// change form but modified ones don't, as in xterm. x/vt encodes the
+// modified ones, so this pins that it keeps ignoring the mode for them.
+func TestModifiedArrowsIgnoreCursorKeyMode(t *testing.T) {
+	kb := newKeyboard()
+	_, _ = kb.e.WriteString("\x1b[?1h")
+	for _, c := range []struct {
+		key  proto.Key
+		want string
+	}{
+		{proto.Key{Code: vt.KeyLeft}, "\x1bOD"},
+		{proto.Key{Code: vt.KeyLeft, Mod: uint16(uv.ModCtrl)}, "\x1b[1;5D"},
+		{proto.Key{Code: vt.KeyUp, Mod: uint16(uv.ModShift)}, "\x1b[1;2A"},
+	} {
+		if got := kb.typed(c.key); got != c.want {
+			t.Errorf("%v types %q, want %q", uv.Key{Code: c.key.Code, Mod: uv.KeyMod(c.key.Mod)}, got, c.want)
+		}
+	}
+}
+
 // Keys legacy terminals don't have type nothing, with or without modifiers.
 // x/vt would type U+FFFD for them.
 func TestKeysLegacyTerminalsLackTypeNothing(t *testing.T) {
