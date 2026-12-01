@@ -3,6 +3,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"syscall"
 	"time"
@@ -24,6 +25,9 @@ func DialOrStart(path, version, exe, logPath string) (*Conn, error) {
 	}
 	cmd := exec.Command(exe, "server")
 	cmd.Dir = "/"
+	if _, set := os.LookupEnv("GOMUX_SOCKET"); set { // as resolved here: relative, it would mean /<name> there
+		cmd.Env = append(os.Environ(), "GOMUX_SOCKET="+path)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("starting the server: %w", err)

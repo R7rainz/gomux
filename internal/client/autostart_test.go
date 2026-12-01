@@ -128,3 +128,15 @@ func TestDialOrStartGivesUpOnAServerThatNeverListens(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// The server runs in /, so a relative GOMUX_SOCKET must reach it absolute.
+func TestDialOrStartWithARelativeSocketPath(t *testing.T) {
+	path := socketFor(t, "listen")
+	t.Chdir(filepath.Dir(path))
+	t.Setenv("GOMUX_SOCKET", filepath.Base(path)) // as the user set it; path is what config resolves it to
+	c, err := DialOrStart(path, "test", os.Args[0], "LOG")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}
