@@ -2,7 +2,6 @@ package term
 
 import (
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -14,10 +13,10 @@ import (
 
 // sendKey types k into e, as a legacy terminal (xterm) would send it.
 func sendKey(e *vt.Emulator, k proto.Key) {
-	key, seq := legacyKey(k)
-	if seq != "" || key == (vt.KeyPressEvent{}) {
-		e.SendText(seq) // for no key, an empty write: harmless, and still one write per key
-	} else {
+	switch key, seq := legacyKey(k); {
+	case seq != "":
+		e.SendText(seq)
+	case key != (vt.KeyPressEvent{}):
 		e.SendKey(key)
 	}
 }
@@ -27,11 +26,12 @@ func sendKey(e *vt.Emulator, k proto.Key) {
 // neither for a key legacy terminals don't have, such as F13. (x/vt would
 // type U+FFFD for those: it falls back to string(code).)
 //
-// x/vt v0.1.0 encodes keys the legacy way only and sends nothing for a
-// combination it has no case for. Clients report many such combinations as
-// distinct keys (Bubble Tea turns on key disambiguation in the outer
-// terminal): shift+enter, ctrl+shift+a, and every modified arrow, editing and
-// function key, so ctrl+left would do nothing in a shell.
+// Clients report combinations such as shift+tab, alt+ctrl+backspace and
+// ctrl+2 as distinct keys (Bubble Tea turns on key disambiguation in the
+// outer terminal). x/vt v0.1.1 encodes modified cursor, editing and function
+// keys in xterm's CSI 1;m form, shift+enter and ctrl+shift+letter, but
+// otherwise only the legacy way: it sends nothing, or the wrong thing, for
+// the other combinations.
 func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 	code, text := k.Code, k.Text
 	mod := uv.KeyMod(k.Mod) & (uv.ModShift | uv.ModAlt | uv.ModCtrl) // the only ones legacy terminals send
@@ -40,12 +40,8 @@ func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 		code = c
 	}
 
-	if final, ok := xtermKeys[code]; ok && mod != 0 {
-		m := strconv.Itoa(1 + int(mod)) // xterm's parameter: 1 + shift(1) + alt(2) + ctrl(4), the same bits as uv's
-		if final[0] > '9' {
-			return key, "\x1b[1;" + m + final
-		}
-		return key, "\x1b[" + final + ";" + m + "~"
+	if slices.Contains(xtermKeys, code) && mod != 0 {
+		return vt.KeyPressEvent{Code: code, Mod: mod}, "" // x/vt sends xterm's CSI 1;m form
 	}
 	switch {
 	case code == vt.KeyTab && mod&uv.ModShift != 0:
@@ -53,7 +49,7 @@ func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 	case code == vt.KeyBackspace && mod&uv.ModCtrl != 0:
 		code, text, mod = 'h', "", uv.ModCtrl|alt // ^H, as most terminals send
 	case code >= uv.KeyExtended:
-		if _, ok := xtermKeys[code]; !ok && !slices.Contains(vtKeypad, code) {
+		if !slices.Contains(xtermKeys, code) && !slices.Contains(vtKeypad, code) {
 			return key, "" // no legacy encoding
 		}
 		mod = alt
@@ -81,15 +77,13 @@ func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 	return vt.KeyPressEvent{Code: code, Text: text, Mod: mod}, ""
 }
 
-// xtermKeys are the keys x/vt encodes only unmodified. With modifiers xterm
-// sends CSI 1 ; m <letter>, or CSI <number> ; m ~.
-var xtermKeys = map[rune]string{
-	vt.KeyUp: "A", vt.KeyDown: "B", vt.KeyRight: "C", vt.KeyLeft: "D",
-	vt.KeyHome: "H", vt.KeyEnd: "F",
-	vt.KeyInsert: "2", vt.KeyDelete: "3", vt.KeyPgUp: "5", vt.KeyPgDown: "6",
-	vt.KeyF1: "P", vt.KeyF2: "Q", vt.KeyF3: "R", vt.KeyF4: "S",
-	vt.KeyF5: "15", vt.KeyF6: "17", vt.KeyF7: "18", vt.KeyF8: "19",
-	vt.KeyF9: "20", vt.KeyF10: "21", vt.KeyF11: "23", vt.KeyF12: "24",
+// xtermKeys are the cursor, editing and function keys legacy terminals have.
+// x/vt encodes them, with modifiers too.
+var xtermKeys = []rune{
+	vt.KeyUp, vt.KeyDown, vt.KeyRight, vt.KeyLeft, vt.KeyHome, vt.KeyEnd,
+	vt.KeyInsert, vt.KeyDelete, vt.KeyPgUp, vt.KeyPgDown,
+	vt.KeyF1, vt.KeyF2, vt.KeyF3, vt.KeyF4, vt.KeyF5, vt.KeyF6,
+	vt.KeyF7, vt.KeyF8, vt.KeyF9, vt.KeyF10, vt.KeyF11, vt.KeyF12,
 }
 
 // keypadKeys are numpad keys x/vt has no case for (clients report them under
