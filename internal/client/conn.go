@@ -1,5 +1,5 @@
-// Package client is the client side of gomux: talking to the server and,
-// from item 007 on, the terminal UI (CLAUDE.md §6.2).
+// Package client is the client side of gomux: talking to the server,
+// starting it, and the terminal UI of an attached session (CLAUDE.md §6.2).
 package client
 
 import (
