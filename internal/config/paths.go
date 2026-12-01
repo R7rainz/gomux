@@ -11,9 +11,14 @@ import (
 
 // SocketPath returns where the server listens. ownDir reports whether gomux
 // owns the socket's directory, and so must create it or check it is private.
-// GOMUX_SOCKET is used exactly as given, with ownDir false.
+// GOMUX_SOCKET is used as given, with ownDir false; a relative one is made
+// absolute from the current directory, so that every client and the server
+// (which runs in /) mean the same file.
 func SocketPath() (path string, ownDir bool, err error) {
 	if p := os.Getenv("GOMUX_SOCKET"); p != "" {
+		if p, err = filepath.Abs(p); err != nil {
+			return "", false, err
+		}
 		return p, false, checkSocketLen(p)
 	}
 	dir := filepath.Join(os.TempDir(), fmt.Sprintf("gomux-%d", os.Getuid())) // TempDir is $TMPDIR or /tmp

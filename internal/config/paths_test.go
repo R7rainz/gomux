@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/R7rainz/gomux/internal/testutil"
 )
 
 func TestSocketPath(t *testing.T) {
@@ -57,5 +59,16 @@ func TestStateDir(t *testing.T) {
 		if got, err := StateDir(); err != nil || got != c.want {
 			t.Errorf("XDG_STATE_HOME=%q: got %q, %v; want %q", c.xdg, got, err, c.want)
 		}
+	}
+}
+
+// A relative GOMUX_SOCKET means the same file to every client and to the
+// server, which runs in /: it is made absolute from the current directory.
+func TestRelativeGomuxSocketIsMadeAbsolute(t *testing.T) {
+	dir := testutil.SocketDir(t) // t.TempDir is too long for a socket path on macOS
+	t.Chdir(dir)
+	t.Setenv("GOMUX_SOCKET", "dev.sock")
+	if path, _, err := SocketPath(); err != nil || path != filepath.Join(dir, "dev.sock") {
+		t.Fatalf("got %q, %v; want %q", path, err, filepath.Join(dir, "dev.sock"))
 	}
 }
