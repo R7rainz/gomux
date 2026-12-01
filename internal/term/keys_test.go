@@ -26,8 +26,11 @@ func (kb keyboard) typed(k proto.Key) string {
 	var out []byte
 	buf := make([]byte, 64)
 	for !bytes.HasSuffix(out, []byte(end)) {
-		n, _ := kb.e.Read(buf)
+		n, err := kb.e.Read(buf)
 		out = append(out, buf[:n]...)
+		if err != nil {
+			break // the marker won't come; the caller's comparison fails instead
+		}
 	}
 	<-done
 	return strings.TrimSuffix(string(out), end)
@@ -46,8 +49,8 @@ func clientKey(code rune, mod uv.KeyMod) proto.Key {
 	return k
 }
 
-// x/vt sends nothing for combinations it has no case for, such as shift+enter
-// or ctrl+left, and U+FFFD for keys it doesn't know (see legacyKey). Every
+// x/vt sends nothing for combinations it has no case for, such as ctrl+2 or
+// shift+escape, and U+FFFD for keys it doesn't know (see legacyKey). Every
 // common key must type something real with every combination of shift, ctrl
 // and alt.
 func TestEveryKeyCombinationTypesSomething(t *testing.T) {
