@@ -169,7 +169,7 @@ Unchanged, apart from step 3 above.
 - [x] `keys.go` leaves modified-key encoding to `x/vt`; `Pane` uses `emu.Close()`
 - [x] CLAUDE.md updated (see What is needed)
 - [x] `go test -race ./...` and `govulncheck ./...` pass; `/security-review` and `/code-review` findings fixed or rejected with a reason here
-- [ ] CI green; merged with Rebase and merge
+- [x] CI green; merged with Rebase and merge (PR #8)
 
 ## Open questions
 
