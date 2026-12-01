@@ -482,3 +482,34 @@ func shellPID(t *testing.T, a *attached) int {
 	})
 	return pid
 }
+
+// Variables naming the terminal (or multiplexer) the client runs in would
+// make programs in a pane use features or paths that aren't there
+// (CLAUDE.md §1, §6.6). The user's own variables stay.
+func TestPaneEnvDropsOuterTerminalIdentity(t *testing.T) {
+	outer := []string{
+		"ITERM_SESSION_ID", "ITERM_PROFILE", "LC_TERMINAL", "LC_TERMINAL_VERSION", "TERM_SESSION_ID",
+		"KITTY_WINDOW_ID", "KITTY_PID", "KITTY_PUBLIC_KEY",
+		"WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "WEZTERM_EXECUTABLE",
+		"ALACRITTY_WINDOW_ID", "ALACRITTY_SOCKET", "VTE_VERSION", "KONSOLE_VERSION",
+		"WT_SESSION", "WT_PROFILE_ID", "TMUX", "TMUX_PANE", "STY",
+		"ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "GHOSTTY_BIN_DIR",
+	}
+	var env []string
+	for _, k := range outer {
+		env = append(env, k+"=x")
+	}
+	env = append(env, "ZELLIJ_CONFIG_DIR=/cfg", "HOME=/home/u")
+	got := paneEnv(env, "/bin/sh", "/s.sock", 1)
+	for _, kv := range got {
+		k, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(outer, k) {
+			t.Errorf("%s reached the pane", k)
+		}
+	}
+	for _, keep := range []string{"ZELLIJ_CONFIG_DIR=/cfg", "HOME=/home/u"} {
+		if !slices.Contains(got, keep) {
+			t.Errorf("%s was dropped", keep)
+		}
+	}
+}
