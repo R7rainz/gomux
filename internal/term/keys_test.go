@@ -114,6 +114,12 @@ func TestKeysTypeWhatXtermSends(t *testing.T) {
 		{"numpad left", proto.Key{Code: vt.KeyKpLeft}, "\x1b[D"},
 		{"ctrl+numpad left", proto.Key{Code: vt.KeyKpLeft, Mod: ctrl}, "\x1b[1;5D"},
 		{"numpad divide", proto.Key{Code: vt.KeyKpDivide}, "/"},
+		{"ctrl+russian es with base c", proto.Key{Code: 'с', Mod: ctrl, Base: 'c'}, "\x03"},
+		{"ctrl+russian es without base", proto.Key{Code: 'с', Mod: ctrl}, "с"},
+		{"ctrl+a on azerty keeps the layout's a", proto.Key{Code: 'a', Mod: ctrl, Base: 'q'}, "\x01"},
+		{"ctrl+shift+russian es with base c", proto.Key{Code: 'с', Mod: ctrl | shift, Base: 'c'}, "\x03"},
+		{"alt+shift+1 with shifted", proto.Key{Code: '1', Mod: alt | shift, Shifted: '!'}, "\x1b!"},
+		{"alt+shift+1 without shifted", proto.Key{Code: '1', Mod: alt | shift}, "\x1b1"},
 	}
 	kb := newKeyboard()
 	for _, c := range cases {
