@@ -43,22 +43,12 @@ func (e *env) outerEnv(changes ...string) []string {
 	env := os.Environ()
 	for _, kv := range append(base, changes...) {
 		k, _, set := strings.Cut(kv, "=")
-		env = slicesDeleteKey(env, k)
+		env = withoutKey(env, k)
 		if set {
 			env = append(env, kv)
 		}
 	}
 	return env
-}
-
-func slicesDeleteKey(env []string, key string) []string {
-	out := env[:0:0]
-	for _, kv := range env {
-		if !strings.HasPrefix(kv, key+"=") {
-			out = append(out, kv)
-		}
-	}
-	return out
 }
 
 // outer runs script with /bin/sh in a pane of its own, standing in for the
@@ -205,7 +195,7 @@ func TestNewRefusesToNestInTheSameServer(t *testing.T) {
 	e := setup(t)
 	run := func(gomuxVar string, args ...string) string {
 		c := exec.Command(e.bin, append([]string{"new"}, args...)...)
-		c.Env = append(slicesDeleteKey(os.Environ(), "GOMUX"), "GOMUX_SOCKET="+e.path, "GOMUX="+gomuxVar)
+		c.Env = append(withoutKey(os.Environ(), "GOMUX"), "GOMUX_SOCKET="+e.path, "GOMUX="+gomuxVar)
 		out, _ := c.CombinedOutput() // stdin and stdout aren't terminals
 		return string(out)
 	}
