@@ -306,8 +306,9 @@ sleep 100`)
 // Keys typed before and after a paste reach the program in that order, even
 // though the paste skips the emulator's pipe.
 func TestPasteKeepsOrderWithKeys(t *testing.T) {
-	const rounds = 20 // a reordering race would show up in some round
-	p := shPane(t, fmt.Sprintf(`stty -icanon -echo; echo ready; dd bs=1 count=%d 2>/dev/null; echo; sleep 100`, 3*rounds))
+	const rounds = 200 // a reordering race shows up in some round; more rounds catch it more often
+	out := filepath.Join(t.TempDir(), "out")
+	p := shPane(t, fmt.Sprintf(`stty -icanon -echo; echo ready; dd bs=1 count=%d of='%s' 2>/dev/null; : > '%[2]s.done'; sleep 100`, 3*rounds, out))
 	waitScreen(t, p, "ready")
 	for range rounds {
 		p.SendKey(proto.Key{Code: 'a', Text: "a"})
@@ -316,7 +317,13 @@ func TestPasteKeepsOrderWithKeys(t *testing.T) {
 		}
 		p.SendKey(proto.Key{Code: 'c', Text: "c"})
 	}
-	waitScreen(t, p, strings.Repeat("abc", rounds))
+	testutil.Eventually(t, 5*time.Second, "the program to read every key and paste", func() bool {
+		_, err := os.Stat(out + ".done")
+		return err == nil
+	})
+	if got, _ := os.ReadFile(out); string(got) != strings.Repeat("abc", rounds) {
+		t.Fatalf("the program read %q, want abc %d times", got, rounds)
+	}
 }
 
 // Regression: a paste larger than the input cap, sent while the program isn't
