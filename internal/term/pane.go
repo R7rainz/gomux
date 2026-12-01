@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	uv "github.com/charmbracelet/ultraviolet"
@@ -21,11 +22,17 @@ import (
 // (CLAUDE.md §6.3, §6.7). Its methods are safe for concurrent use.
 type Pane struct {
 	t   *Term
-	mu  sync.Mutex // guards every emulator call except reads of its reply pipe, and bracketedPaste
+	mu  sync.Mutex // guards every emulator call except reads of its reply pipe, and the mode fields below
 	emu *vt.Emulator
 
 	bracketedPaste bool          // the program turned on bracketed paste (mode 2004)
 	changed        chan struct{} // see Changed
+
+	// A synchronized frame (mode 2026) is being drawn: output doesn't signal
+	// Changed until it ends, or until syncEnd fires after syncCap.
+	syncing bool
+	syncGen int // tells a late syncEnd for an earlier frame from the current one
+	syncEnd *time.Timer
 }
 
 // StartPane runs the program described by s with a new emulator of the same
@@ -37,21 +44,7 @@ func StartPane(s Spec) (*Pane, error) {
 	if err := checkSize(s.Cols, s.Rows); err != nil {
 		return nil, err
 	}
-	p := &Pane{emu: vt.NewEmulator(s.Cols, s.Rows), changed: make(chan struct{}, 1)}
-	// shortcut: no scrollback, since nothing can show it; Phase 5 sets the
-	// configured size (general.scrollback). x/vt's SetScrollbackSize can't
-	// do this: it ignores 0, and misses the alternate screen, which would keep
-	// 10,000 lines of what vim and less scroll and clear.
-	p.emu.SetScrollbackSize(1) // in case screens can't reach them
-	for _, scr := range screens(p.emu) {
-		scr.SetScrollback(nil)
-	}
-	// Mode changes, including the ones a full reset (ESC c) makes, all go
-	// through these callbacks, which run inside emulator calls, under p.mu.
-	p.emu.SetCallbacks(vt.Callbacks{
-		EnableMode:  func(m ansi.Mode) { p.bracketedPaste = p.bracketedPaste || m == ansi.ModeBracketedPaste },
-		DisableMode: func(m ansi.Mode) { p.bracketedPaste = p.bracketedPaste && m != ansi.ModeBracketedPaste },
-	})
+	p := newPane(s.Cols, s.Rows)
 	s.Output = screenWriter{p}
 	t, err := Start(s)
 	if err != nil {
@@ -63,6 +56,62 @@ func StartPane(s Spec) (*Pane, error) {
 	return p, nil
 }
 
+// newPane is a pane's emulator side, ready for output, without a program.
+func newPane(cols, rows int) *Pane {
+	p := &Pane{emu: vt.NewEmulator(cols, rows), changed: make(chan struct{}, 1)}
+	// shortcut: no scrollback, since nothing can show it; Phase 5 sets the
+	// configured size (general.scrollback). x/vt's SetScrollbackSize can't
+	// do this: it ignores 0, and misses the alternate screen, which would keep
+	// 10,000 lines of what vim and less scroll and clear.
+	p.emu.SetScrollbackSize(1) // in case screens can't reach them
+	for _, scr := range screens(p.emu) {
+		scr.SetScrollback(nil)
+	}
+	// Mode changes, including the ones a full reset (ESC c) makes, all go
+	// through these callbacks, which run inside emulator calls, under p.mu.
+	p.emu.SetCallbacks(vt.Callbacks{
+		EnableMode:  func(m ansi.Mode) { p.modeChanged(m, true) },
+		DisableMode: func(m ansi.Mode) { p.modeChanged(m, false) },
+	})
+	// x/vt answers a query for synchronized output with "not recognized" until
+	// the mode has been set once, and programs that ask first (nvim) would
+	// then never use it. Setting it off makes the answer "reset": supported.
+	_, _ = p.emu.WriteString(ansi.ResetModeSynchronizedOutput)
+	return p
+}
+
+// modeChanged follows the modes the pane acts on. It runs inside emulator
+// calls, under p.mu.
+func (p *Pane) modeChanged(m ansi.Mode, on bool) {
+	switch m {
+	case ansi.ModeBracketedPaste:
+		p.bracketedPaste = on
+	case ansi.ModeSynchronizedOutput:
+		switch {
+		case on && !p.syncing:
+			p.syncing = true
+			p.syncGen++
+			gen := p.syncGen
+			p.syncEnd = time.AfterFunc(syncCap, func() {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if p.syncing && p.syncGen == gen {
+					p.syncing = false
+					p.markChanged()
+				}
+			})
+		case !on && p.syncing:
+			p.syncing = false
+			p.syncEnd.Stop()
+		}
+	}
+}
+
+// syncCap is how long a synchronized frame may stay open before its output
+// signals anyway, as in tmux: a program that dies mid-frame can't freeze its
+// pane.
+var syncCap = time.Second
+
 // screenWriter feeds the program's output to the pane's emulator.
 type screenWriter struct{ p *Pane }
 
@@ -70,7 +119,9 @@ func (w screenWriter) Write(b []byte) (int, error) {
 	w.p.mu.Lock()
 	defer w.p.mu.Unlock()
 	n, err := w.p.emu.Write(b)
-	w.p.markChanged()
+	if !w.p.syncing { // a frame still being drawn signals when it ends
+		w.p.markChanged()
+	}
 	return n, err
 }
 

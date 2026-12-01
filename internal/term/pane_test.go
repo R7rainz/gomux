@@ -478,3 +478,68 @@ func TestStartPaneRefusesBadSpecs(t *testing.T) {
 		}
 	}
 }
+
+// changedNow reports whether a Changed signal is waiting, and consumes it.
+func changedNow(p *Pane) bool {
+	select {
+	case <-p.Changed():
+		return true
+	default:
+		return false
+	}
+}
+
+// Apps that ask first (nvim does) use synchronized output only if the
+// terminal says it knows the mode. x/vt answers "not recognized" until the
+// mode has been set once, so a new pane must answer "reset" (recognized).
+func TestPaneAnswersSynchronizedOutputQuery(t *testing.T) {
+	p := newPane(20, 2)
+	reply := make(chan string)
+	go func() {
+		buf := make([]byte, 64)
+		n, _ := p.emu.Read(buf)
+		reply <- string(buf[:n])
+	}()
+	_, _ = screenWriter{p}.Write([]byte("\x1b[?2026$p"))
+	if got := <-reply; got != "\x1b[?2026;2$y" {
+		t.Fatalf("DECRQM 2026 answered %q, want %q", got, "\x1b[?2026;2$y")
+	}
+}
+
+// Output inside a synchronized frame (CSI ?2026h ... CSI ?2026l) signals a
+// change only once the frame is complete, so no client sees half of it.
+func TestSynchronizedFrameSignalsWhenComplete(t *testing.T) {
+	p := newPane(20, 2)
+	w := screenWriter{p}
+	_, _ = w.Write([]byte("before"))
+	if !changedNow(p) {
+		t.Fatal("plain output didn't signal")
+	}
+	_, _ = w.Write([]byte("\x1b[?2026h\x1b[Hhalf a frame"))
+	if changedNow(p) {
+		t.Fatal("a frame still being drawn signaled")
+	}
+	_, _ = w.Write([]byte(" and the rest\x1b[?2026l"))
+	if !changedNow(p) {
+		t.Fatal("the completed frame didn't signal")
+	}
+}
+
+// A frame left open (the app crashed mid-frame) signals after syncCap, so
+// the pane can't freeze.
+func TestSynchronizedFrameLeftOpenSignalsAfterCap(t *testing.T) {
+	defer func(d time.Duration) { syncCap = d }(syncCap)
+	syncCap = 100 * time.Millisecond
+	p := newPane(20, 2)
+	_, _ = screenWriter{p}.Write([]byte("\x1b[?2026hnever finished"))
+	// Observation window: nothing before the cap.
+	time.Sleep(syncCap / 2)
+	if changedNow(p) {
+		t.Fatal("an open frame signaled before the cap")
+	}
+	select {
+	case <-p.Changed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("an open frame never signaled")
+	}
+}
