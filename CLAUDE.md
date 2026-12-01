@@ -28,7 +28,7 @@ It works over SSH if installed on the remote host, but SSH use does not drive de
     - Ctrl on non-Latin layouts and Alt+Shift+digit: the `gomux new` item.
   - **Scrollback and search:** gomux's own, in Phase 5.
   - **Mouse:** the windows-and-panes item.
-  - **Output speed:** about 6–8 MB/s of scrolling output, against hundreds in a bare terminal (§7).
+  - **Output speed:** about 6–8 MB/s of scrolling output, against hundreds in a bare terminal. `x/vt` v0.1.1 takes about 92 MB/s; the `x/vt` upgrade item adopts it (§7).
   - **Images:** a non-goal (§5).
 
 **The design must serve these workflows:**
@@ -55,7 +55,7 @@ Phase 2 has started:
 - **Item 009** added sessions to the server. `session.new` starts the client's login shell in a one-pane session and attaches the connection, which then receives the pane's screens and sends keys, pastes and resizes. The server stops when its last session ends, and `ls` shows each session's creation time and attachment.
 - **Item 010** made screen snapshots about 8× cheaper, stopped panes from keeping scrollback nothing can show, and recorded that a pane must behave like the bare terminal (§1).
 
-Nothing draws a pane yet, and the server is started by hand. Next: the `gomux new` item (server autostart, the `gomux new` command, and a client that draws the pane), then the terminal-colors item (§6.6).
+Nothing draws a pane yet, and the server is started by hand. Next: the `x/vt` upgrade item (v0.1.1, §7), then the `gomux new` item (server autostart, the `gomux new` command, and a client that draws the pane), then the terminal-colors item (§6.6).
 
 ## 3. Commands
 
@@ -250,7 +250,10 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
   - Variables identifying the outer terminal are removed: `TERM_PROGRAM_VERSION`, `TERMINFO`, and `GHOSTTY_*` for Ghostty (add other terminals' variables as they're found). Otherwise shells and apps detect the outer terminal and use features our emulator doesn't implement.
   - `TERM` must advertise only what the emulator actually implements. Shipping our own terminfo entry is a non-goal.
 - **Output:** PTY bytes go into the emulator (screen, alternate screen, cursor, modes, scrollback ring). Output is never treated as plain text.
-  - **Scrollback is one line until Phase 5 can show it** (`StartPane`, item 010). `x/vt` refuses 0, and its default of 10,000 lines grows to about 250 MB in a 200-column pane. The alternate screen keeps none.
+  - **A pane keeps no scrollback until Phase 5 can show it** (`StartPane`, item 010).
+    - `x/vt` gives each of its two screens 10,000 lines, about 250 MB in a 200-column pane. The alternate screen fills its own when vim or less scroll or clear.
+    - `x/vt` has no API to turn that off: `SetScrollbackSize` ignores 0 and reaches only the main screen. So `StartPane` reaches both screens through reflection (`screens`).
+    - If an `x/vt` upgrade moves them, `TestPaneKeepsNoScrollback` fails, and panes fall back to one line on the main screen.
 - **Query replies:** the emulator's answers to device attributes, cursor-position reports and OSC 10/11 color queries are written back to the PTY. Without them, apps such as nvim and fish stall or misbehave (fish 4 shows no prompt until DA1 is answered).
   - Every reply `x/vt` can write is numeric or fixed. It has no title reports, clipboard reads or DCS replies, so pane output can't make it type chosen text back into the shell (item 008 checked the source; `TestPaneAnswersQueriesButNotHostileOnes` pins it).
   - **Known limits, both about default colors, to be solved together in the terminal-colors item, after the `gomux new` item:**
@@ -430,7 +433,7 @@ type Plugin interface {
 | Need | Choice | Why / notes |
 |---|---|---|
 | PTY | `github.com/creack/pty` v1.1.24 | De facto standard, pure Go, Linux/macOS/BSD. No Windows, which matches the non-goal. Its `v2` tag (2023) never became a release; v1 is the maintained line.<br>The master is opened per OS: through Go's poller on Linux (closing it wakes a blocked reader), but as a blocking descriptor on macOS (closing it is postponed while a read is pending). That's why panes are killed by process-group signals (§6.6). |
-| VT emulation | `github.com/charmbracelet/x/vt` v0.1.0 | **Chosen by the prototype spike (item 002); added in item 008.** Brings in `ultraviolet`, `x/ansi` and a few small indirect modules, all pure Go. MIT, maintained by Charm, and shares its cell model (`ultraviolet`, `x/ansi`) with Bubble Tea v2.<br>• Passed every headless fixture: truecolor, alternate screen, scroll regions, wide characters and emoji, replies to DA, cursor-position and OSC 11 queries.<br>• Passed both security fixtures: it ignores title reports and clipboard reads.<br>• Encodes keys, paste and mouse by the app's modes.<br>• Worked with sh, dash, bash, zsh, fish, vim, nvim, lazygit, btop and less.<br>Caveats are in §6.3. Measured in item 010:<br>• It takes about 6–8 MB/s of scrolling output: ultraviolet's `Buffer.DeleteLineArea` scrolls by copying every cell instead of moving whole lines. The fix belongs upstream.<br>• Each emulator reserves a 4 MB buffer for OSC and DCS payloads, which also caps their size. Its pages are never touched, so it counts against the heap but not real memory (0.65 MB resident per 80×24 emulator). Rejected: `vito/midterm` (breaks on emoji, doesn't answer OSC 11, has no key encoder, not goroutine-safe) and `hinshun/vt10x` (unmaintained since 2022). |
+| VT emulation | `github.com/charmbracelet/x/vt` v0.1.0 | **Chosen by the prototype spike (item 002); added in item 008.** Brings in `ultraviolet`, `x/ansi` and a few small indirect modules, all pure Go. MIT, maintained by Charm, and shares its cell model (`ultraviolet`, `x/ansi`) with Bubble Tea v2.<br>• Passed every headless fixture: truecolor, alternate screen, scroll regions, wide characters and emoji, replies to DA, cursor-position and OSC 11 queries.<br>• Passed both security fixtures: it ignores title reports and clipboard reads.<br>• Encodes keys, paste and mouse by the app's modes.<br>• Worked with sh, dash, bash, zsh, fish, vim, nvim, lazygit, btop and less.<br>Caveats are in §6.3. Measured in item 010:<br>• v0.1.0 takes about 6–8 MB/s of scrolling output: ultraviolet's `Buffer.DeleteLineArea` scrolls by copying every cell instead of moving whole lines.<br>• v0.1.1 (2026-11-30) moves whole lines and takes about 92 MB/s. It also encodes modified keys itself, which overlaps `internal/term/keys.go`. The `x/vt` upgrade item adopts it.<br>• Both versions give the alternate screen its own scrollback with no API to turn it off (§6.6).<br>• Each emulator reserves a 4 MB buffer for OSC and DCS payloads, which also caps their size. Its pages are never touched, so it counts against the heap but not real memory (0.65 MB resident per 80×24 emulator). Rejected: `vito/midterm` (breaks on emoji, doesn't answer OSC 11, has no key encoder, not goroutine-safe) and `hinshun/vt10x` (unmaintained since 2022). |
 | Client UI | `charm.land/bubbletea/v2` v2.1.1 + `charm.land/lipgloss/v2` v2.1.1 | **v2 chosen by the spike;** v1 has had no release since September 2025. Its `View` is declarative (alternate screen, cursor position and shape, mouse mode), and its key events convert directly into the emulator's. Import from `charm.land/...`. Lipgloss v2's `Width`/`Height` include the border. Bubble Tea is for the interface only, not PTYs or emulation. |
 | Peer credentials | `golang.org/x/sys` v0.50.0 | Added in item 004. The Go team's own pure-Go extension of `syscall` (no cgo), already pulled in indirectly by Bubble Tea. The standard library has no peer-credential call on macOS. |
 | Config | `github.com/BurntSushi/toml` | `MetaData.Undecoded()` provides unknown-key warnings. |
@@ -489,6 +492,7 @@ This is the spec's phase order with four deliberate changes, marked ⚠. Each ph
    - ✓ Server-side screen state and the shell matrix (§8) in CI: item 008 (`term.Pane`, `proto.Screen`).
    - ✓ Sessions in the server (`session.new`, screen streaming, input events): item 009, split from the `gomux new` item at review.
    - ✓ Cheaper snapshots and no unused scrollback: item 010.
+   - The `x/vt` upgrade item: v0.1.1's faster scrolling, with `keys.go` reconciled with its new key encoding.
    - A single pane drawn from those snapshots by a client, plus server autostart and the `gomux new` command: the `gomux new` item.
    - Exit: nvim, btop and fish are usable in one pane, resize works, and no zombie processes are left.
    - ⚠ VT emulation moves here from the spec's Phase 5. Splits and reattach both need server-side screen state, so they cannot be built on raw byte forwarding. Phase 5 hardens the emulator.
@@ -502,7 +506,7 @@ This is the spec's phase order with four deliberate changes, marked ⚠. Each ph
    - Scrollback and copy mode with OSC 52; multiple clients.
    - Scrollback memory: `x/vt` keeps scrollback as full rows of 112-byte cells, so 10,000 lines of a 240-column pane take about 270 MB (measured in item 009). Bounded, but worth trimming.
    - Alternate-screen and wide-character edge cases, query replies, focus-event passthrough.
-   - Terminal restoration on crash; throughput (`yes`, large `cat`): `x/vt` takes about 6–8 MB/s of scrolling output (item 010, §7).
+   - Terminal restoration on crash; throughput (`yes`, large `cat`): `x/vt` v0.1.0 takes about 6–8 MB/s of scrolling output, v0.1.1 about 92 MB/s (item 010, §7).
 6. **Configuration and workspaces.**
    - Full TOML schema, validation, reload, keybinding remapping, themes.
    - `.gomux.toml`, `gomux open`, trust, built-in layouts, recent projects.
