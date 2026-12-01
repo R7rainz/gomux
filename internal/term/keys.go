@@ -39,8 +39,11 @@ func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 	if c, ok := keypadKeys[code]; ok {
 		code = c
 	}
-	if mod&uv.ModCtrl != 0 && k.Base != 0 && !hasCtrlCode(code) && hasCtrlCode(k.Base) {
-		code = k.Base // a layout without Latin letters: ctrl+С sends ^C, as in xterm
+	// A non-ASCII key with no control code of its own uses its US-layout key:
+	// ctrl+С sends ^C. ASCII keys keep their own meaning on any layout, as in
+	// kitty: AZERTY's ' sits where 4 is, and ctrl+4 would be ^\ (SIGQUIT).
+	if mod&uv.ModCtrl != 0 && code >= 0x80 && k.Base != 0 && !hasCtrlCode(code) && hasCtrlCode(k.Base) {
+		code = k.Base
 	}
 
 	if slices.Contains(xtermKeys, code) && mod != 0 {
