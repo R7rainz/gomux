@@ -543,3 +543,32 @@ func TestSynchronizedFrameLeftOpenSignalsAfterCap(t *testing.T) {
 		t.Fatal("an open frame never signaled")
 	}
 }
+
+// Frames drawn back to back can end and start within one read of output.
+// The finished frame must still signal, and be what a snapshot shows.
+func TestBackToBackSynchronizedFramesSignal(t *testing.T) {
+	p := newPane(30, 2)
+	_, _ = screenWriter{p}.Write([]byte("\x1b[?2026hfirst frame\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[Hsecond half"))
+	if !changedNow(p) {
+		t.Fatal("the finished frame didn't signal")
+	}
+	if s := testutil.ScreenText(p.Snapshot()); !strings.Contains(s, "first frame") || strings.Contains(s, "second half") {
+		t.Fatalf("snapshot shows %q, want the finished frame only", s)
+	}
+}
+
+// Whatever asks for a snapshot during a frame (a client attaching, a resize)
+// gets the last complete screen, never half a frame.
+func TestSnapshotDuringAFrameShowsTheLastCompleteScreen(t *testing.T) {
+	p := newPane(30, 2)
+	w := screenWriter{p}
+	_, _ = w.Write([]byte("before"))
+	_, _ = w.Write([]byte("\x1b[?2026h\x1b[2J\x1b[Hhalf a frame"))
+	if s := testutil.ScreenText(p.Snapshot()); !strings.Contains(s, "before") || strings.Contains(s, "half") {
+		t.Fatalf("mid-frame snapshot shows %q, want the screen before the frame", s)
+	}
+	_, _ = w.Write([]byte(", done\x1b[?2026l"))
+	if s := testutil.ScreenText(p.Snapshot()); !strings.Contains(s, "half a frame, done") {
+		t.Fatalf("after the frame, the snapshot shows %q", s)
+	}
+}
