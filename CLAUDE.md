@@ -171,13 +171,14 @@ gomux --version           binary version + protocol version, e.g. "gomux v0.1.0 
   - **Waiting:** the client dials every 10 ms for up to 5 s. A goroutine waits on the server process, so a server that exits at start-up is reported at once and reaped. The error points to `server.log`, where a background server writes why it didn't start.
   - **Stale sockets:** the server removes them itself (`sock.Listen`).
   - **The start-up lock.** A server between bind and listen refuses connections just as a stale socket does. Without a lock, two servers starting at once (a terminal restoring tabs) could end with one deleting the other's fresh socket and leaving it running unreachable.
-    - So `sock.Listen` holds an exclusive `flock` on `<socket>.lock` (0600, `O_NOFOLLOW`, never removed) across the stale check, bind and listen. The losing server then finds the winner answering and exits.
+    - So `sock.Listen` holds an exclusive `flock` on `<socket>.lock` (0600, `O_NOFOLLOW`, never removed) across the stale check, bind and listen. The losing server then finds the winner answering, logs that at info level and exits.
+    - A server holds the lock only for a moment, so another server waits at most 10 s for it (`lockWait`). It also refuses a lock file owned by another user, which in a `GOMUX_SOCKET` directory others can write to could otherwise be held forever.
     - tmux takes the same lock, in the client.
   - **macOS 27.** Quitting a terminal app (Cmd-Q) can make launchd kill every process the app started, `setsid` daemons included. tmux is affected too (tmux#5465); herdr works around it with a one-shot `launchctl bootstrap gui/$UID` job (herdr#4920).
     - It seems to depend on the app being allowed under System Settings → General → Login Items & Extensions → Background app activity, which is the workaround until gomux needs its own.
     - Separately, after a GUI logout a surviving server loses DNS and user lookups (herdr#4100). The fix needs private Mach APIs, which `CGO_ENABLED=0` rules out. Known limit.
 - **Socket path** (`config.SocketPath`, item 004):
-  - `$GOMUX_SOCKET`, used as given;
+  - `$GOMUX_SOCKET`, used as given, but made absolute from the current directory, so every client and the server (which runs in `/`) mean the same file (item 012);
   - else `$XDG_RUNTIME_DIR/gomux/default.sock`;
   - else `$TMPDIR/gomux-$UID/default.sock`. macOS has no `XDG_RUNTIME_DIR`, and `$TMPDIR` falls back to `/tmp`.
   - Relative XDG paths are ignored, as the XDG spec requires. A path longer than `sun_path` allows (103 usable bytes on macOS, 107 on Linux) is an error that suggests `GOMUX_SOCKET`.
@@ -227,7 +228,10 @@ Dependencies point one way: `client → proto, sock, config`; `server → proto,
     - Once the PTY breaks, `Write` fails rather than queuing input that would never be delivered.
   - **waiter:** `cmd.Wait()` reaps the process, then it waits up to 200 ms for the last output, closes the master and closes `Done()`. `ExitState()` gives the exit code or signal.
 - **Each pane's emulator** (`term.Pane`, item 008) is a plain `vt.Emulator` behind one mutex. Output from the reader, key and paste events, resize and snapshots all take it, so a snapshot is one consistent moment. `vt.SafeEmulator` was rejected: it locks per call (a 2,000-cell snapshot could catch a half-updated line) and its `Read` checks an unsynchronized flag.
-  - **Synchronized frames** (item 012, as in tmux). While an app draws a frame inside `CSI ?2026h` … `CSI ?2026l`, its output doesn't signal `Changed` until the frame ends, so no client gets half of it. A frame left open signals after 1 s (`syncCap`).
+  - **Synchronized frames** (item 012, as in tmux). While an app draws a frame inside `CSI ?2026h` … `CSI ?2026l`, its output doesn't signal `Changed` until the frame ends, so no client gets half of it.
+    - The end of a frame always signals, even when the next frame starts in the same read.
+    - Meanwhile `Snapshot` returns the screen as it was when the frame began, so a client attaching or a resize never gets half a frame either.
+    - A frame left open signals after 1 s (`syncCap`).
   - **Telling apps the mode is supported.** `x/vt` reports mode 2026 as unknown until it has been set once, so a new pane sets it off at the start. Apps that ask first, such as nvim, then use it.
 - **Each pane's emulator reply pipe** (`x/vt`): query replies and encoded input both come out of `emu.Read`, an `io.Pipe` that blocks the emulator until someone reads. One goroutine per pane (the reply drain) hands them to `Term.Write`. Two caveats found in the spike, both handled:
   - Replies are written while the emulator's lock is held. If the app stops reading its input and the PTY's input buffer fills, a drain that wrote to the PTY would block, and with it the pane's emulator writes and screen reads. `Term.Write` never blocks (its queue is capped at 1 MiB), and once the queue is full the drain drops the bytes, so a stuck app stalls only its own input. `TestStuckProgramDoesNotStallScreen` guards this.
@@ -337,6 +341,7 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
     - Accepted in item 012 instead of the ≤25 ms goal: anything shorter needs our own input reader in front of Bubble Tea.
     - tmux's default is 10 ms since 3.5 (before, 500 ms was a well-known vim annoyance).
   - **Keys carry their base and shifted codes** when the terminal reports them (the client asks for the kitty protocol's alternate keys, item 012). So Ctrl+С on a Russian layout sends `^C`, and Alt+Shift+1 sends `ESC !`.
+    - Only non-ASCII keys fall back to their base key, as in kitty. ASCII keys keep their own meaning on any layout: AZERTY's `'` sits where `4` is on a US layout, and Ctrl+4 would be `^\` (SIGQUIT).
 - **Rejected: raw stdin pass-through.** The outer terminal encodes keys according to *its* modes, not the inner app's. Arrows in vim, paste markers and mouse coordinates would all need translating, which means re-implementing what the emulator already does.
 - **Known limit:** `x/vt` v0.1.1 encodes keys the legacy way only, plus xterm's modified-key form. The kitty keyboard protocol is an upstream TODO (see "Later" in §5).
 
@@ -674,7 +679,7 @@ Security is checked at fixed points, not when someone remembers.
 | CI | Every push: `gofmt`, `govulncheck`, `go vet`, `staticcheck`, `go test -race`. Weekly: a scheduled `govulncheck`, so new CVEs in dependencies show up without a push. |
 
 **Trust boundaries in gomux** (what the checks look at):
-- **The socket.** Other local users are kept out by the 0600/0700 permissions, the refusal of unsafe directories, and the peer-UID check in both directions (§6.1). Malformed or oversized frames hit the size limit and the fuzzed decoder, and bad input never panics the server. Sizes a client sends for panes are capped at 1000 columns × 500 rows before they reach an emulator, which allocates cols × rows cells (about 119 MB at the cap; item 009). Each client's outbox is bounded (one screen waiting and 64 other messages, then a disconnect). Server-supplied text is stripped of control characters before the client prints it (`client.Printable`): messages, names, and every run of screen text the client draws (`client.render`, item 012). Server start-up is serialized by a 0600 lock file (§6.1). In a `GOMUX_SOCKET` directory another user controls, a planted lock file can stop the server from starting, but can't hijack it: the peer-UID check still guards every connection.
+- **The socket.** Other local users are kept out by the 0600/0700 permissions, the refusal of unsafe directories, and the peer-UID check in both directions (§6.1). Malformed or oversized frames hit the size limit and the fuzzed decoder, and bad input never panics the server. Sizes a client sends for panes are capped at 1000 columns × 500 rows before they reach an emulator, which allocates cols × rows cells (about 119 MB at the cap; item 009). Each client's outbox is bounded (one screen waiting and 64 other messages, then a disconnect). Server-supplied text is stripped of control characters before the client prints it (`client.Printable`): messages, names, and every run of screen text the client draws (`client.render`, item 012). Server start-up is serialized by a 0600 lock file (§6.1). In a `GOMUX_SOCKET` directory another user controls, a planted lock file is refused, and a held one makes start-up fail after 10 s rather than hang. Either way it can't hijack anything: the peer-UID check still guards every connection.
 - **Pane output is untrusted.** Any program, or `cat` of a downloaded file, can emit escape sequences, and they must never inject input into the shell.
   - Don't implement reports that echo attacker-controlled text back to the PTY (window and icon title reports).
   - Allow OSC 52 clipboard *writes* only, never clipboard reads.
