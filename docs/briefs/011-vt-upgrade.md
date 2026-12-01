@@ -1,6 +1,6 @@
 # 011 — Upgrade x/vt to v0.1.1
 
-Status: Approved
+Status: Done
 Phase: 2 (CLAUDE.md §9)
 Branch: `build/011-vt-upgrade`. It changes code, so it gets a PR (CLAUDE.md §14); this brief is the PR's first commit.
 Issue: none
@@ -164,11 +164,11 @@ Unchanged, apart from step 3 above.
 
 ## Done when
 
-- [ ] gomux builds on `x/vt` v0.1.1, with no other module changes
-- [ ] Every existing test passes; paste order holds in 100 runs, also under load
-- [ ] `keys.go` leaves modified-key encoding to `x/vt`; `Pane` uses `emu.Close()`
-- [ ] CLAUDE.md updated (see What is needed)
-- [ ] `go test -race ./...` and `govulncheck ./...` pass; `/security-review` and `/code-review` findings fixed or rejected with a reason here
+- [x] gomux builds on `x/vt` v0.1.1, with no other module changes
+- [x] Every existing test passes; paste order holds in 100 runs, also under load
+- [x] `keys.go` leaves modified-key encoding to `x/vt`; `Pane` uses `emu.Close()`
+- [x] CLAUDE.md updated (see What is needed)
+- [x] `go test -race ./...` and `govulncheck ./...` pass; `/security-review` and `/code-review` findings fixed or rejected with a reason here
 - [ ] CI green; merged with Rebase and merge
 
 ## Open questions
@@ -180,4 +180,45 @@ None left. Both were answered at review on 2026-12-01:
 
 ## Notes after implementation
 
-Deviations from this brief, and why.
+**Deviations from the design above:**
+- **`TestPasteKeepsOrderWithKeys` changed more than its round count.** At 200 rounds the 600 characters wrap across screen lines, so the screen can't be compared. The program now writes what it reads to a file and creates a flag file when done (CLAUDE.md §15), and the test compares the file exactly.
+- **Commit order.** The test changes and the barrier change landed before the version bump, and both work on v0.1.0 too. So no commit has the reordering bug, and every commit passes on its own.
+- **`Paste`'s comment changed.** It describes what `x/vt`'s own `Paste` does, which v0.1.1 changed: it now goes through the reply pipe in one write, which the drain still passes on in pieces.
+- **One test was added** at code review: `TestModifiedArrowsIgnoreCursorKeyMode` (see below).
+
+**Measured** (this machine, 1 s per emulator run):
+
+| | v0.1.0 | v0.1.1 |
+|---|---|---|
+| Emulator alone, 200×50 | 6.6 MB/s | 91.4 MB/s |
+| Emulator alone, 80×24 | 11.0 MB/s | 95.3 MB/s |
+| 100 MB of `tr | fold` output through a real 200×50 pane | 15.2 s | 3.7 s |
+
+- The same pipeline into `/dev/null` takes about 4 s on its own, so on v0.1.1 the pane is no longer the bottleneck.
+- `BenchmarkSnapshot` is unchanged at 0.21 ms.
+
+**Regression proof** (CLAUDE.md §15): on v0.1.1 with the old barrier (`SendText("")`), a single run of the 200-round paste test failed 47 times out of 50. With 20 rounds it had failed less than once in 20 runs. With the fix it passes 100 runs in a row, normally and under CPU load.
+
+**Checks run:**
+- `go test -race ./...`, plus `-count=5` of `internal/term` and `internal/server`, both normally and under CPU load (12 × `yes`).
+- gofmt, `go vet` and staticcheck for darwin and linux, and govulncheck; `go mod verify`.
+- The shell matrix with sh, dash, bash, zsh and fish (nushell isn't installed here; macOS CI runs it).
+- Upstream `x/vt` v0.1.1's own suite with `-race`.
+- Every commit builds and passes on its own.
+- Test names compared with `main`: all 182 still pass, and one was added.
+
+**`/security-review`:** no findings.
+- **Can pane output type into the shell?** Every write to the emulator's input pipe was listed for both versions. The ones pane output can reach are the same in both: device attributes, status and cursor reports, mode reports, OSC 10/11/12 color replies, and in-band resize. All are numbers or fixed strings. The query, OSC, DCS and APC handlers didn't change.
+- **The new fast paths** only print complete ASCII runs and complete UTF-8 characters, and never interpret a sequence or reply.
+- **The paste barrier** still waits for the drain. Paste text is still stripped before it is bracketed, and still goes to the Term in one write.
+- **`Close`** opens no new write path.
+- **Key encoding** builds the same fixed sequences from a table.
+- The cluster cache is per emulator, so nothing is shared between panes.
+
+**`/code-review`** (high): no correctness bugs, 4 small findings, all fixed:
+1. This brief's status and boxes didn't match CLAUDE.md (fixed here, at close).
+2. A test comment still named Shift+Enter and Ctrl+Left as keys `x/vt` sends nothing for. It now names Ctrl+2 and Shift+Escape, which raw v0.1.1 was checked to type nothing for.
+3. Nothing pinned modified arrows with application cursor keys on (vim and nvim turn them on), now that `x/vt` encodes them.
+   - Added `TestModifiedArrowsIgnoreCursorKeyMode`: Ctrl+Left gives `CSI 1;5D` while plain Left gives `ESC O D`.
+   - It fails when the modifiers are dropped before `x/vt` sees them.
+4. The `typed` helper would spin forever if the pipe ever failed. It now stops on a read error, and the comparison fails instead.
