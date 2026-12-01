@@ -198,9 +198,20 @@ func paneEnv(env []string, shell, socket string, paneID int) []string {
 		"GOMUX="+socket, "GOMUX_PANE="+strconv.Itoa(paneID))
 }
 
-// replacedVars are removed from the client's environment, and some of them
-// set again by paneEnv.
-var replacedVars = []string{"SHELL", "TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERMINFO", "GOMUX", "GOMUX_PANE"}
+// replacedVars are removed from the client's environment, and the first ones
+// set again by paneEnv. The rest name the terminal or multiplexer the client
+// runs in: iTerm2, Terminal.app, kitty, WezTerm, Alacritty, VTE terminals,
+// Konsole, Windows Terminal, tmux, screen and zellij (GHOSTTY_* go too).
+var replacedVars = []string{
+	"SHELL", "TERM", "COLORTERM", "TERM_PROGRAM", "GOMUX", "GOMUX_PANE",
+	"TERM_PROGRAM_VERSION", "TERMINFO",
+	"ITERM_SESSION_ID", "ITERM_PROFILE", "LC_TERMINAL", "LC_TERMINAL_VERSION", "TERM_SESSION_ID",
+	"KITTY_WINDOW_ID", "KITTY_PID", "KITTY_PUBLIC_KEY",
+	"WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "WEZTERM_EXECUTABLE",
+	"ALACRITTY_WINDOW_ID", "ALACRITTY_SOCKET", "VTE_VERSION", "KONSOLE_VERSION",
+	"WT_SESSION", "WT_PROFILE_ID", "TMUX", "TMUX_PANE", "STY",
+	"ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID",
+}
 
 // clampSize caps a client's terminal size before it reaches an emulator,
 // which allocates cols × rows cells (CLAUDE.md §13).
