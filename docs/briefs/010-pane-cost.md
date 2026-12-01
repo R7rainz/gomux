@@ -141,7 +141,7 @@ Unchanged.
 - [x] CLAUDE.md records the bare-terminal principle, its gaps and the measured limits
 - [x] `go test -race ./...` and `govulncheck ./...` pass
 - [x] `/code-review` findings fixed or rejected with a reason here
-- [ ] CI green; merged with Rebase and merge
+- [x] CI green; merged with Rebase and merge (PR #7)
 
 ## Open questions
 
