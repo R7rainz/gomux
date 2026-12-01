@@ -33,6 +33,7 @@ type Pane struct {
 	syncing bool
 	syncGen int // tells a late syncEnd for an earlier frame from the current one
 	syncEnd *time.Timer
+	held    proto.Screen // the last complete screen, which Snapshot returns meanwhile
 }
 
 // StartPane runs the program described by s with a new emulator of the same
@@ -90,6 +91,7 @@ func (p *Pane) modeChanged(m ansi.Mode, on bool) {
 		switch {
 		case on && !p.syncing:
 			p.syncing = true
+			p.held = snapshot(p.emu)
 			p.syncGen++
 			gen := p.syncGen
 			p.syncEnd = time.AfterFunc(syncCap, func() {
@@ -103,6 +105,7 @@ func (p *Pane) modeChanged(m ansi.Mode, on bool) {
 		case !on && p.syncing:
 			p.syncing = false
 			p.syncEnd.Stop()
+			p.markChanged() // here, not after the write: the next frame may start in the same one
 		}
 	}
 }
@@ -206,6 +209,9 @@ func (p *Pane) Resize(cols, rows int) error {
 func (p *Pane) Snapshot() proto.Screen {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.syncing {
+		return p.held // never half a frame, whoever asks (a resize, a client attaching)
+	}
 	return snapshot(p.emu)
 }
 
