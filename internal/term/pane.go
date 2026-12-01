@@ -114,9 +114,9 @@ func (p *Pane) SendKey(k proto.Key) {
 //
 // A paste is all or nothing: it goes to the Term in a single Write, which
 // takes it whole into an idle input queue, or refuses it whole with an error
-// while the program isn't reading. (x/vt's own Paste writes the brackets and
-// the text separately, in pipe-sized pieces, so a full queue could cut a
-// paste or drop its closing bracket.) After Done it returns ErrExited.
+// while the program isn't reading. (x/vt's own Paste goes through the reply
+// pipe, which the drain hands on in pieces, so a full queue could cut a paste
+// or drop its closing bracket.) After Done it returns ErrExited.
 func (p *Pane) Paste(text string) error {
 	text = strings.Map(func(r rune) rune {
 		if r == ansi.ESC || (r >= 0x80 && r <= 0x9f) {
