@@ -20,6 +20,8 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/R7rainz/gomux/internal/client"
 	"github.com/R7rainz/gomux/internal/config"
 	"github.com/R7rainz/gomux/internal/proto"
@@ -30,18 +32,22 @@ import (
 // version is set by release builds: go build -ldflags "-X main.version=v1.2.3".
 var version string
 
-// `gomux server` is deliberately missing: users never need to start it by hand
-// once autostart exists (item 007).
+// `gomux server` is deliberately missing: `gomux new` starts it (item 012).
 const usage = `usage: gomux <command>
 
 commands:
-  ls            list sessions
-  kill-server   stop the server and every session
-  --version     print the version
+  new [name] [-c dir] [--force]   create a session and show it here
+  ls                              list sessions
+  kill-server                     stop the server and every session
+  --version                       print the version
 `
 
-// errUsage means the flag package has already explained the problem.
-var errUsage = errors.New("usage")
+var (
+	// errUsage means the flag package has already explained the problem.
+	errUsage = errors.New("usage")
+	// errFailed means the command has already said what went wrong.
+	errFailed = errors.New("failed")
+)
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -51,6 +57,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	commands := map[string]func(args []string, stdout io.Writer) error{
+		"new":         cmdNew,
 		"ls":          cmdLs,
 		"kill-server": cmdKillServer,
 		"server":      cmdServer,
@@ -72,10 +79,95 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if errors.Is(err, errUsage) {
 			return 2
 		}
+		if errors.Is(err, errFailed) {
+			return 1
+		}
 		fmt.Fprintln(stderr, "gomux:", err)
 		return 1
 	}
 	return 0
+}
+
+// cmdNew creates a session running the user's shell and shows it on this
+// terminal until the session ends, starting the server if none is running
+// (CLAUDE.md §5, §6.1).
+func cmdNew(args []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("gomux new", flag.ContinueOnError)
+	dir := flags.String("c", "", "start the session in `dir` (default: the current directory)")
+	force := flags.Bool("force", false, "run even inside a pane of the same server")
+	if err := flags.Parse(args); err != nil {
+		return errUsage
+	}
+	var name string
+	if flags.NArg() > 0 { // gomux new api -c dir: flags may follow the name
+		name = flags.Arg(0)
+		if err := flags.Parse(flags.Args()[1:]); err != nil {
+			return errUsage
+		}
+		if flags.NArg() > 0 {
+			return errors.New("new takes at most one session name")
+		}
+	}
+	path, _, err := config.SocketPath()
+	if err != nil {
+		return err
+	}
+	if g := os.Getenv("GOMUX"); !*force && g != "" && filepath.Clean(g) == filepath.Clean(path) {
+		return errors.New("this is a pane of the same server: sessions should be nested with care; unset GOMUX, or use --force")
+	}
+	size, err := terminalSize()
+	if err != nil {
+		return err
+	}
+	cwd := *dir
+	if cwd == "" {
+		if cwd, err = os.Getwd(); err != nil {
+			return err
+		}
+	}
+	if cwd, err = filepath.Abs(cwd); err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	state, err := config.StateDir()
+	if err != nil {
+		return err
+	}
+	conn, err := client.DialOrStart(path, versionString(), exe, filepath.Join(state, "server.log"))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.Request(proto.TypeSessionNew, proto.SessionNew{
+		Name: name, Dir: cwd, Cols: int(size.Col), Rows: int(size.Row), Env: os.Environ(),
+	}); err != nil {
+		return err
+	}
+	ended, err := conn.Attach(os.Stdin, os.Stdout)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "[%s]\n", ended) // the terminal is restored by now
+	if ended != client.Exited {
+		return errFailed
+	}
+	return nil
+}
+
+// terminalSize is the size of the terminal on stdin and stdout, which must
+// both be one.
+func terminalSize() (*unix.Winsize, error) {
+	if _, err := unix.IoctlGetWinsize(int(os.Stdin.Fd()), unix.TIOCGWINSZ); err != nil {
+		return nil, errors.New("new needs a terminal: stdin isn't one")
+	}
+	size, err := unix.IoctlGetWinsize(int(os.Stdout.Fd()), unix.TIOCGWINSZ)
+	if err != nil {
+		return nil, errors.New("new needs a terminal: stdout isn't one")
+	}
+	return size, nil
 }
 
 func cmdLs(args []string, stdout io.Writer) error {
