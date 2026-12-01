@@ -1,6 +1,6 @@
 # 012 — `gomux new`: autostart and the first client
 
-Status: Approved
+Status: Done
 Phase: 2 (CLAUDE.md §9)
 Branch: `feat/012-gomux-new`. Feature work, so it gets a PR (CLAUDE.md §14); this brief is the PR's first commit.
 Issue: none
@@ -323,12 +323,12 @@ It also brings:
 
 ## Done when
 
-- [ ] `gomux new [name] [-c dir] [--force]` starts the server when needed, creates the session and draws it; typing, pasting and resizing work; exiting restores the terminal
-- [ ] The start-up race is fixed and startup errors reach the log and the user
-- [ ] Ctrl on non-Latin layouts and Alt+Shift+digit work (finding 5)
-- [ ] nvim, btop and fish are usable in one pane (Phase 2's exit, with you checking by hand)
-- [ ] CLAUDE.md updated (see Design)
-- [ ] `go test -race ./...` and `govulncheck ./...` pass; `/security-review` and `/code-review` findings fixed or rejected with a reason here
+- [x] `gomux new [name] [-c dir] [--force]` starts the server when needed, creates the session and draws it; typing, pasting and resizing work; exiting restores the terminal
+- [x] The start-up race is fixed and startup errors reach the log and the user
+- [x] Ctrl on non-Latin layouts and Alt+Shift+digit work (finding 5)
+- [ ] nvim, btop and fish are usable in one pane (Phase 2's exit, with you checking by hand). The automated part passes: nvim and btop in `TestAppsRunInsideNew`, fish in the shell matrix. Your check in Ghostty is still to come.
+- [x] CLAUDE.md updated (see Design)
+- [x] `go test -race ./...` and `govulncheck ./...` pass; `/security-review` and `/code-review` findings fixed or rejected with a reason here
 - [ ] CI green; merged with Rebase and merge
 
 ## Open questions
@@ -344,4 +344,66 @@ None left. All three were answered at review on 2026-12-01, as recommended:
 
 ## Notes after implementation
 
-Deviations from this brief, and why.
+**Deviations from the design above:**
+- **Decision 9 now covers every snapshot,** not just the change signal (code review).
+  - When a frame begins, the pane keeps the screen as it was. `Snapshot` returns that copy until the frame ends, so a client attaching or a resize never gets half a frame either. That removes the "not covered" caveat above.
+  - The end of a frame signals from the mode callback, so a frame ending and the next one starting in the same read still signals. Before, a pane drawing frames back to back could freeze.
+- **The start-up lock** waits at most 10 s (`lockWait`), and refuses a lock file another user owns (code review). The design blocked forever. A lost start-up race is logged at info level, not as an error.
+- **A relative `GOMUX_SOCKET` is made absolute** by `config.SocketPath`, and handed to the started server that way (code review). The server runs in `/`, where the relative path meant another file. CLAUDE.md §6.1 is updated.
+- **The base-key fallback for Ctrl applies only to non-ASCII keys,** as in kitty (code review). On AZERTY, Ctrl+' had become Ctrl+4, which sends `^\` (SIGQUIT).
+- **The environment list is wider than decision 7's.**
+  - Added: `VTE_VERSION`, `TERM_SESSION_ID` (Terminal.app and iTerm2), Alacritty's and Konsole's variables, `ITERM_PROFILE`, `WT_PROFILE_ID`, `KITTY_PUBLIC_KEY` and `WEZTERM_EXECUTABLE`.
+  - zellij's three variables are listed by name instead of `ZELLIJ*`, so a user's own `ZELLIJ_CONFIG_DIR` stays.
+- **Drawing is tested end to end only.** Without a terminal, Bubble Tea knows no window size and draws nothing. So the unit test of `Attach` checks how a session ends, and drawing is checked by the end-to-end tests running the client in a PTY.
+- **Two findings from those end-to-end tests** were about the tests, not gomux:
+  - **`pendin`:** macOS sets this terminal flag whenever a terminal goes back to line mode, and clears it on the next read. The terminal-settings check ignores it.
+  - **The prompt:** macOS's `/etc/bashrc` sets its own, so the tests set a fixed one through `~/.profile` and wait for it before typing, as a user would.
+- **Added at your request during this item:**
+  - the README's Status section, with a v0.1 checklist, progress bars and a roadmap table;
+  - CLAUDE.md §12, step 6: keep it current at each item's close;
+  - a `handoff.md` for a documentation agent (kept out of git).
+
+**Measured** (`BenchmarkRender`, a 200×50 screen with a truecolor change every 4 cells):
+- Building the styled text takes 0.53 ms (28,521 allocations), and Bubble Tea's parse of it 0.46 ms. That is about 1 ms per frame, under the 2 ms target.
+- 100 MB of output through a pane is unchanged from item 011.
+
+**Regression proofs** (each test run against the code without the change):
+- **The start-up lock:**
+  - Without it, `Listen` deleted a starting server's socket (`TestListenWaitsForAServerStartingUp`), and `TestConcurrentListenHasOneWinner` failed 30 runs out of 30.
+  - `TestLockGivesUpOnAHeldLock` caught the wait that never ended.
+- **Startup errors:** `TestServerStartErrorsReachTheLog` found an empty log. `TestALosingServerLogsNoError` found an ERROR line.
+- **Synchronized frames:**
+  - The three tests failed without the hold: the query answered `0`, a half frame signaled, and an open frame signaled before the cap.
+  - Without the review fix, the back-to-back and mid-frame tests failed.
+- **Keys:** Ctrl+С typed "с", Alt+Shift+1 sent `ESC 1`, and AZERTY's Ctrl+' sent `\x1c`.
+- **The environment:** `TestPaneEnvDropsOuterTerminalIdentity` listed every variable that reached the pane.
+- **A relative socket:** the `config` test got a relative path, and the autostart test saw the server exit at start-up.
+
+**Checks run:**
+- `go test -race ./...`, plus `-count=5` of `internal/term`, `internal/server`, `internal/client` and `internal/sock`, and three runs under CPU load (12 × `yes`) that also included `cmd/gomux`.
+- The shell matrix with sh, dash, bash, zsh and fish.
+- gofmt, `go vet` and staticcheck for darwin and linux, govulncheck, `go mod verify`, and a cgo-free linux build.
+- New modules checked: MIT or BSD, and no cgo.
+- Every commit builds and passes on its own.
+- Test names compared with `main`: 183 before, 233 after, none removed.
+- **Not tested:** refusing another user's lock file, which needs a second account.
+
+**`/security-review`:** no findings.
+- **Screen text** reaches your terminal only through `client.Printable`, and styles and the cursor only as parsed numbers.
+- **Pane output** gains no way to type into the shell.
+- **Autostart** uses `os.Executable()`, with no `PATH` lookup and no shell, and every connection goes through the peer-UID check.
+- **The lock file** is safe in gomux's own directory.
+- **Nothing new is logged** about the environment, keys or screens.
+
+**`/code-review`** (high): no design problems; 7 findings, all fixed.
+1. A relative `GOMUX_SOCKET` broke autostart.
+2. Back-to-back synchronized frames could freeze a pane.
+3. AZERTY's Ctrl+punctuation sent control codes.
+4. The start-up lock could wait forever.
+5. A lost start-up race was logged as an error.
+6. A resize mid-frame sent a torn frame (fixed by 2).
+7. Two test helpers duplicated each other.
+
+**Still yours to do:**
+- **The Cmd-Q test on macOS 27** (Open questions, 1).
+- **Using it by hand in Ghostty:** fish, nvim, btop and lazygit; resize, paste, Escape in vim, and Ctrl+arrows.
