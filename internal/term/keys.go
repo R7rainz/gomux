@@ -39,6 +39,9 @@ func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 	if c, ok := keypadKeys[code]; ok {
 		code = c
 	}
+	if mod&uv.ModCtrl != 0 && k.Base != 0 && !hasCtrlCode(code) && hasCtrlCode(k.Base) {
+		code = k.Base // a layout without Latin letters: ctrl+С sends ^C, as in xterm
+	}
 
 	if slices.Contains(xtermKeys, code) && mod != 0 {
 		return vt.KeyPressEvent{Code: code, Mod: mod}, "" // x/vt sends xterm's CSI 1;m form
@@ -62,19 +65,30 @@ func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 			}
 			return key, s
 		}
-		if c := unicode.ToLower(code); c >= 'a' && c <= 'z' || strings.ContainsRune(`[\]^_ `, c) {
+		if c := unicode.ToLower(code); hasCtrlCode(c) {
 			code, text, mod = c, "", uv.ModCtrl|alt // x/vt's control codes; shift doesn't change them
 		} else {
 			mod &^= uv.ModCtrl // no control code: the plain key
 		}
 	}
 	if mod&uv.ModShift != 0 && unicode.IsPrint(code) {
-		if text == "" {
-			text = string(unicode.ToUpper(code)) // shift+alt+a arrives without text
+		if text == "" { // shift+alt+a arrives without text
+			text = string(unicode.ToUpper(code))
+			if k.Shifted != 0 {
+				text = string(k.Shifted) // shift+1 is '!' on this layout
+			}
 		}
 		mod &^= uv.ModShift
 	}
 	return vt.KeyPressEvent{Code: code, Text: text, Mod: mod}, ""
+}
+
+// hasCtrlCode reports whether ctrl with c sends a control code: letters,
+// [\]^_ and space, and the digits and / in ctrlKeys.
+func hasCtrlCode(c rune) bool {
+	_, ok := ctrlKeys[c]
+	c = unicode.ToLower(c)
+	return ok || c >= 'a' && c <= 'z' || strings.ContainsRune(`[\]^_ `, c)
 }
 
 // xtermKeys are the cursor, editing and function keys legacy terminals have.
