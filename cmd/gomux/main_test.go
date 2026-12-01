@@ -265,7 +265,7 @@ func TestServerStartErrorsReachTheLog(t *testing.T) {
 	}
 	state := filepath.Join(e.dir, "state")
 	c := exec.Command(e.bin, "server")
-	c.Env = append(envWithout("GOMUX_SOCKET"), "XDG_RUNTIME_DIR="+run, "XDG_STATE_HOME="+state)
+	c.Env = append(withoutKey(os.Environ(), "GOMUX_SOCKET"), "XDG_RUNTIME_DIR="+run, "XDG_STATE_HOME="+state)
 	if out, err := c.CombinedOutput(); err == nil {
 		t.Fatalf("the server started in an unsafe directory:\n%s", out)
 	}
@@ -278,15 +278,15 @@ func TestServerStartErrorsReachTheLog(t *testing.T) {
 	}
 }
 
-// envWithout is the test's environment without key.
-func envWithout(key string) []string {
-	var env []string
-	for _, kv := range os.Environ() {
+// withoutKey is env without the variable key.
+func withoutKey(env []string, key string) []string {
+	var out []string
+	for _, kv := range env {
 		if !strings.HasPrefix(kv, key+"=") {
-			env = append(env, kv)
+			out = append(out, kv)
 		}
 	}
-	return env
+	return out
 }
 
 // Two `gomux new` at once start two servers, and the one that finds the
