@@ -78,6 +78,11 @@ func TestSnapshotTurnsCellsIntoStyledRuns(t *testing.T) {
 			{Text: "ef"},
 		}},
 		{"colored blanks are kept", "\x1b[41m  ", proto.Line{{Text: "  ", Style: proto.Style{Bg: "1"}}}},
+		{"rgb colors one channel apart split", "\x1b[38;2;255;0;0mA\x1b[38;2;255;0;1mB", proto.Line{
+			{Text: "A", Style: proto.Style{Fg: "#ff0000"}},
+			{Text: "B", Style: proto.Style{Fg: "#ff0001"}},
+		}},
+		{"one palette entry as basic and indexed merges", "\x1b[31mA\x1b[38;5;1mB", proto.Line{{Text: "AB", Style: proto.Style{Fg: "1"}}}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -91,6 +96,59 @@ func TestSnapshotTurnsCellsIntoStyledRuns(t *testing.T) {
 				t.Fatalf("got  %#v\nwant %#v", s.Lines[0], c.want)
 			}
 		})
+	}
+}
+
+// Runs must carry exactly the style of each of their cells, and neighbors must
+// differ, through every kind of style change the emulator can store.
+func TestSnapshotRunsMatchEveryCell(t *testing.T) {
+	sgrs := []string{"1", "2", "3", "5", "6", "7", "8", "9", "4", "4:2", "4:3", "4:4", "4:5", "58;5;9",
+		"58;2;1;2;3", "31", "91", "38;5;1", "38;5;9", "38;5;196", "38;2;255;0;0", "38;2;255;0;1",
+		"38;2;255;1;0", "38:1", "38:3::1:2:3", "38:3::1:2:4", "41", "48;5;1", "48;2;0;0;0", "40", "22", "0"}
+	var out strings.Builder
+	for _, sgr := range sgrs {
+		fmt.Fprintf(&out, "\x1b[%smab", sgr) // two cells per style: one changes, one repeats
+	}
+	e := vt.NewEmulator(2*len(sgrs)+5, 1)
+	_, _ = e.WriteString(out.String())
+	runs := snapshot(e).Lines[0]
+	x := 0
+	for i, r := range runs {
+		if i > 0 && r.Style == runs[i-1].Style {
+			t.Errorf("runs %d and %d both have %+v", i-1, i, r.Style)
+		}
+		for range len(r.Text) { // ASCII only: one byte per column
+			if want := styleOf(&e.CellAt(x, 0).Style); r.Style != want {
+				t.Errorf("column %d is in a run with %+v, want %+v", x, r.Style, want)
+			}
+			x++
+		}
+	}
+	if x != 2*len(sgrs) {
+		t.Errorf("runs cover %d columns, want %d", x, 2*len(sgrs))
+	}
+}
+
+// colorfulScreen is a 200x50 screen with a truecolor change every 4 cells, as
+// in item 009's measurements.
+func colorfulScreen() *vt.Emulator {
+	e := vt.NewEmulator(200, 50)
+	var b strings.Builder
+	for y := range 50 {
+		fmt.Fprintf(&b, "\x1b[%d;1H", y+1)
+		for x := range 50 {
+			fmt.Fprintf(&b, "\x1b[38;2;%d;%d;0m\x1b[48;2;0;%d;%dmabcd", x*5, y*5, x*5, y*5)
+		}
+	}
+	_, _ = e.WriteString(b.String())
+	return e
+}
+
+func BenchmarkSnapshot(b *testing.B) {
+	e := colorfulScreen()
+	b.ReportAllocs()
+	for b.Loop() {
+		snapshot(e)
 	}
 }
 
