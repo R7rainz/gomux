@@ -129,6 +129,19 @@ func TestSnapshotRunsMatchEveryCell(t *testing.T) {
 	}
 }
 
+// oddColor breaks color.Color's contract that channels stay within 0xffff.
+type oddColor struct{}
+
+func (oddColor) RGBA() (r, g, b, a uint32) { return 0x1ffff, 0x10000, 0xffffffff, 0xffff }
+
+// A snapshot runs on a client's writer, where a panic stops the server, so a
+// color type x/vt might add someday must not be able to cause one.
+func TestOddColorsCannotPanic(t *testing.T) {
+	if got := colorOf(oddColor{}); len(got) != 7 || got[0] != '#' {
+		t.Fatalf("got %q, want some #rrggbb", got)
+	}
+}
+
 // colorfulScreen is a 200x50 screen with a truecolor change every 4 cells, as
 // in item 009's measurements.
 func colorfulScreen() *vt.Emulator {

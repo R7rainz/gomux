@@ -286,9 +286,10 @@ func colorOf(c color.Color) proto.Color {
 	case ansi.IndexedColor:
 		return proto.Color(strconv.Itoa(int(c)))
 	default:
-		r, g, b, _ := c.RGBA() // 16 bits per channel
+		r, g, b, _ := c.RGBA()
+		r, g, b = r>>8&0xff, g>>8&0xff, b>>8&0xff // masked: an index past hex would panic
 		const hex = "0123456789abcdef"
-		return proto.Color([]byte{'#', hex[r>>12], hex[r>>8&15], hex[g>>12], hex[g>>8&15], hex[b>>12], hex[b>>8&15]})
+		return proto.Color([]byte{'#', hex[r>>4], hex[r&15], hex[g>>4], hex[g&15], hex[b>>4], hex[b&15]})
 	}
 }
 
