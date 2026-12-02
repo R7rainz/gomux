@@ -42,3 +42,4 @@ Approved 2026-12-02 ("ok then lets go with the fixes", in reply to the request f
     - CLAUDE.md §2 didn't list this item. Added.
     - The end-to-end note didn't say it went through gomux. Clarified.
   - **Answered:** the short form, above.
+- **Merged** with Rebase and merge as PR #10, on 2026-12-02, with CI green on ubuntu and macOS.
