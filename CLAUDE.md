@@ -333,7 +333,8 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
       - Shift and Ctrl on Tab, Backspace and Escape (Shift+Tab is back-tab), and Alt+Ctrl+Backspace (`ESC ^H`);
       - Ctrl with digits and `/` (xterm's control codes);
       - numpad keys with Num Lock off, and lock-key bits;
-      - keys legacy terminals lack, such as F13, which type nothing instead of U+FFFD.
+      - keys legacy terminals lack, such as F13, which type nothing instead of U+FFFD;
+      - characters of several code points (👍🏽, a flag, ❤️ from the emoji picker), which arrive as one key with the code `KeyExtended` and their text, and type that text (item 013).
     - `TestEveryKeyCombinationTypesSomething` checks every common key with every Shift/Ctrl/Alt combination, and `TestKeysTypeWhatXtermSends` pins the bytes.
   - **Mouse events** come with the windows-and-panes item, which first uses the mouse itself (focus, wheel). Forwarding them means capturing the mouse, which turns off the outer terminal's own text selection, so item 009's review moved them there.
   - Pressing the prefix twice sends it through literally. Mouse events reach the app only if it enabled mouse mode; otherwise gomux uses them for focus and scrolling.
