@@ -130,7 +130,11 @@ func TestKeysTypeWhatXtermSends(t *testing.T) {
 		{"thumbs up with skin tone", proto.Key{Code: uv.KeyExtended, Text: "👍🏽"}, "👍🏽"},
 		{"flag", proto.Key{Code: uv.KeyExtended, Text: "🇮🇳"}, "🇮🇳"},
 		{"joined family", proto.Key{Code: uv.KeyExtended, Text: "👨‍👩‍👧"}, "👨‍👩‍👧"},
-		{"alt+heart", proto.Key{Code: uv.KeyExtended, Text: "❤️", Mod: alt}, "\x1b❤️"},
+		{"alt with the text (as the protocol allows)", proto.Key{Code: uv.KeyExtended, Text: "❤️", Mod: alt}, "\x1b❤️"},
+		// What clients actually send for ESC followed at once by such a
+		// character: ultraviolet's decoder makes it Alt and clears the text,
+		// so nothing is left to type (an upstream limit, CLAUDE.md §1).
+		{"alt without the text, as decoded", proto.Key{Code: uv.KeyExtended, Mod: alt}, ""},
 		{"ctrl+heart types the heart", proto.Key{Code: uv.KeyExtended, Text: "❤️", Mod: ctrl}, "❤️"},
 		{"several code points without text type nothing", proto.Key{Code: uv.KeyExtended}, ""},
 		{"alt+shift+1 without shifted", proto.Key{Code: '1', Mod: alt | shift}, "\x1b1"},
