@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"syscall"
 	"text/tabwriter"
@@ -146,6 +147,10 @@ func cmdNew(args []string, stdout io.Writer) error {
 	}); err != nil {
 		return err
 	}
+	// From here this process only draws: collect each frame's garbage sooner,
+	// and keep fewer per-CPU caches of free memory (brief 014 measured both).
+	debug.SetGCPercent(50)
+	runtime.GOMAXPROCS(2)
 	ended, err := conn.Attach(os.Stdin, os.Stdout, os.Environ())
 	if err != nil {
 		return err
