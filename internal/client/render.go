@@ -36,22 +36,25 @@ func drawScreen(scr uv.Screen, s proto.Screen) {
 }
 
 // placeCursor shows the cursor where the pane has it, in its shape, or hides
-// it. Only what changed is written to the terminal.
-func placeCursor(scr *uv.TerminalScreen, s proto.Screen) {
+// it. Only what changed is written to the terminal; styled reports whether
+// that included the cursor's style.
+func placeCursor(scr *uv.TerminalScreen, s proto.Screen) (styled bool) {
 	c := s.Cursor
 	if c.Hidden || s.Cols < 1 || s.Rows < 1 {
 		if scr.CursorVisible() {
 			scr.HideCursor()
 		}
-		return
+		return false
 	}
 	scr.SetCursorPosition(min(max(c.X, 0), s.Cols-1), min(max(c.Y, 0), s.Rows-1))
 	if shape, blink := scr.CursorStyle(); shape != cursorShapes[c.Shape] || blink != c.Blink {
 		scr.SetCursorStyle(cursorShapes[c.Shape], c.Blink) // unknown: a block
+		styled = true
 	}
 	if !scr.CursorVisible() {
 		scr.ShowCursor()
 	}
+	return styled
 }
 
 // styleOf is st as ultraviolet draws it. Values it doesn't know (from a newer

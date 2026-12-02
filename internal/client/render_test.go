@@ -101,7 +101,9 @@ func TestPlaceCursorShowsMovesAndHidesIt(t *testing.T) {
 	scr := uv.NewTerminalScreen(&out, nil)
 	scr.Resize(10, 2)
 	s := proto.Screen{Cols: 10, Rows: 2, Cursor: proto.Cursor{X: 4, Y: 1, Shape: proto.CursorBar, Blink: true}}
-	placeCursor(scr, s)
+	if !placeCursor(scr, s) {
+		t.Error("a bar cursor isn't reported as styled")
+	}
 	x, y := scr.CursorPosition()
 	if shape, blink := scr.CursorStyle(); !scr.CursorVisible() || x != 4 || y != 1 || shape != uv.CursorBar || !blink {
 		t.Errorf("cursor visible %v at (%d, %d), %v blinking %v", scr.CursorVisible(), x, y, shape, blink)
@@ -111,7 +113,9 @@ func TestPlaceCursorShowsMovesAndHidesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	placeCursor(scr, s)
+	if placeCursor(scr, s) {
+		t.Error("an unchanged cursor is reported as styled")
+	}
 	if err := scr.Flush(); err != nil {
 		t.Fatal(err)
 	}
