@@ -26,6 +26,7 @@ It works over SSH if installed on the remote host, but SSH use does not drive de
   - **Keys:**
     - Legacy encoding only, with no kitty keyboard protocol (§6.7).
     - Ctrl on non-Latin layouts and Alt+Shift+digit: the `gomux new` item.
+    - Without the kitty protocol, ESC followed at once by a character of several code points (Alt+👍🏽, or Escape just before an emoji) loses both. Ultraviolet's decoder clears the text when it marks a key as Alt, so it's an upstream limit (item 013).
   - **Scrollback and search:** gomux's own, in Phase 5.
   - **Mouse:** the windows-and-panes item.
   - **Images:** a non-goal (§5).
@@ -60,6 +61,7 @@ Phase 2 has started:
   - held synchronized frames;
   - Ctrl on non-Latin layouts;
   - more outer-terminal variables removed from panes.
+- **Item 013** fixed typing characters of several code points (👍🏽, flags, ❤️ from the emoji picker), which arrived as nothing.
 
 Next: the sessions item (`attach`, `detach`, `kill`, `rename`, plain `gomux`), then the terminal-colors item (§6.6). If quitting the terminal app kills the server on macOS 27 (§6.1), a launchd item comes first.
 
