@@ -68,7 +68,7 @@ gomux new            # or: gomux new api -c ~/code/api
 Type, paste and resize as usual. When the shell exits, gomux prints `[exited]` and gives your terminal back as it was.
 
 Good to know:
-- **There's no way back to a session yet.** A session keeps running when you close its terminal, but reattaching comes with `attach`, next. Until then, `gomux kill-server` ends it.
+- **There's no way back to a session yet.** A session keeps running when you close its terminal, but reattaching comes with `attach`, after the client renderer item. Until then, `gomux kill-server` ends it.
 - **Stopping the server** (`gomux kill-server`, or its last session ending) hangs up every program in its panes, as closing a terminal window does. Programs started with `nohup` or `setsid` survive.
 - **On macOS 27,** quitting your terminal app with Cmd-Q may stop the gomux server and its sessions, as it does tmux's. If it does, allow your terminal app under System Settings → General → Login Items & Extensions → Background app activity.
 
