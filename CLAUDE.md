@@ -55,15 +55,20 @@ Phase 2 has started:
 - **Item 009** added sessions to the server. `session.new` starts the client's login shell in a one-pane session and attaches the connection, which then receives the pane's screens and sends keys, pastes and resizes. The server stops when its last session ends, and `ls` shows each session's creation time and attachment.
 - **Item 010** made screen snapshots about 8× cheaper, stopped panes from keeping scrollback nothing can show, and recorded that a pane must behave like the bare terminal (§1).
 - **Item 011** upgraded `x/vt` to v0.1.1. 100 MB of scrolling output through a pane takes 3.5 s instead of 15.2 s, about what the program producing it needs, which closed the output-speed gap (§1).
-- **Item 012** added `gomux new`. It starts the server if none is running, creates a session running your shell, and shows it in your terminal (a Bubble Tea client in `internal/client`) until the shell exits. It also brought:
+- **Item 012** added `gomux new`. It starts the server if none is running, creates a session running your shell, and shows it in your terminal (a client in `internal/client`, on Bubble Tea until item 014) until the shell exits. It also brought:
   - a start-up lock against two servers racing;
   - startup errors written to the server's log;
   - held synchronized frames;
   - Ctrl on non-Latin layouts;
   - more outer-terminal variables removed from panes.
 - **Item 013** fixed typing characters of several code points (👍🏽, flags, ❤️ from the emoji picker), which arrived as nothing.
+- **Item 014** replaced Bubble Tea in the client with ultraviolet, the library under it (§6.7, §7):
+  - no CPU while idle;
+  - Escape in 10 ms instead of 50 on terminals without the kitty protocol;
+  - half the CPU and a sixth of the garbage per frame.
+  - Memory barely moved: 14 MB with btop at 200×50, from 15–16 MB, because ultraviolet keeps three full cell grids.
 
-Next: the sessions item (`attach`, `detach`, `kill`, `rename`, plain `gomux`), then the terminal-colors item (§6.6). If quitting the terminal app kills the server on macOS 27 (§6.1), a launchd item comes first.
+Next: a client renderer without cell grids, prototyped and measured before its brief (item 014's follow-up, chosen by the maintainer), then the sessions item (`attach`, `detach`, `kill`, `rename`, plain `gomux`), then the terminal-colors item (§6.6). If quitting the terminal app kills the server on macOS 27 (§6.1), a launchd item comes first.
 
 ## 3. Commands
 
@@ -209,7 +214,7 @@ internal/sock/    Unix socket transport: private-directory and stale-socket chec
 internal/server/  listener, client connections, event loop, Session/Window/Pane model, command registry
 internal/layout/  layout tree: split, close, resize, navigate, compute rects. Pure, no I/O
 internal/term/    PTY, process spawn/lifecycle, VT emulator wrapper (one per pane)
-internal/client/  Bubble Tea program: input, keybindings, composing panes and chrome, palette UI
+internal/client/  terminal UI on ultraviolet: input, keybindings, composing panes and chrome, palette UI
 internal/config/  defaults, XDG paths, TOML loading, validation, keybinding parsing
 internal/plugin/  built-in plugin interface and manager; one subpackage per plugin
 internal/testutil/ helpers shared by tests only; never imported by production code (§15)
@@ -302,11 +307,20 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
   - **Why not just close the master:** on macOS `creack/pty` opens it as a blocking descriptor, and Go postpones the real `close()` while the reader goroutine is blocked in `read()`. Item 006 measured it: closing the master alone didn't hang up `sleep` within 2 s.
 - **Server shutdown** (`kill-server`, SIGTERM, SIGINT, or the last session ending): stop accepting connections and remove the socket, `Kill` every pane in parallel (SIGHUP, then SIGKILL after the grace period), give each connection up to 1 s to receive what is queued for it, and exit (§6.3). No process in a live pane's process group survives server shutdown; this must be stated in the README. Not covered: jobs left behind by panes whose program had already exited, programs started with `nohup` or `setsid`, and jobs an interactive shell moved to their own group that ignore the hang-up it forwards. If the server crashes, the kernel closes the PTY masters and the result is the same.
   - The server survives SIGHUP by catching and discarding it (`signal.Notify`), **not** `signal.Ignore`. An ignored signal stays ignored in every program the server starts, which would make panes deaf to `Kill`'s hang-up. Found by item 006's security review; `TestHangupsHandledNotIgnored` guards it.
-- **Restoring the client terminal:** on exit, on panic and on server EOF, the client leaves the alternate screen, shows the cursor, turns off mouse, bracketed-paste, focus reporting and the kitty keyboard flags, and restores cooked mode (item 012).
-  - Bubble Tea does all of it when its program ends, including after a panic in `Update` or `View`.
-  - Session end and server EOF arrive as messages that end the program.
-  - The goroutine reading events recovers its own panics and ends the program the same way.
-  - Only then are `[exited]` or `[server exited]` printed, as in tmux.
+- **Restoring the client terminal:** however the client ends, it undoes what it set (items 012 and 014):
+  - It pops the kitty keyboard flags on the alternate screen that pushed them, and turns off modifyOtherKeys.
+  - It leaves the alternate screen, which puts the cursor back where it was, and turns off bracketed paste.
+  - It shows the cursor in the terminal's own style, turns grapheme widths off if it turned them on, and restores cooked mode.
+  - **How (`Attach` in `internal/client/ui.go`):**
+    - `view.restore` writes all of it, then ultraviolet's `Terminal.Stop` restores cooked mode.
+    - Ultraviolet's own reset is muted (`output`), because it would move the cursor to the bottom row and `[exited]` would print there.
+    - It runs in a `defer`, so a panic restores the terminal too.
+    - The goroutine reading events recovers its own panics and hands them to `Attach`, which raises them once the terminal is back.
+  - **How it ends:**
+    - Session end and server EOF arrive from that goroutine.
+    - SIGTERM and SIGINT end the client the same way, printing `[terminated]`.
+  - Only then are `[exited]`, `[server exited]` or `[terminated]` printed, as in tmux.
+  - **A known upstream limit:** after `Stop`, ultraviolet's input goroutine stays in `read()` until one more byte arrives. The client exits right after, so it does no harm.
   - Unlike tmux, whose server owns the client's terminal, a server crash leaves the terminal restored.
   - `kill -9` on the client leaves it raw, as with any program.
 
@@ -316,20 +330,28 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
 - **Server → client:** `pane.screen` events, each a whole `proto.Screen` (style runs and the cursor): one on attach, then one after each change, rate-limited (§6.3). Window state (pane rects, metadata) joins them with windows (Phase 4).
   - `shortcut: whole screens, not changed lines; scrolling output changes every line anyway. Item 009 measured a 200×50 screen with a truecolor change every 4 cells at 156 KB and 2.2 ms to snapshot and encode (537 KB and 3.2 ms with a change in every cell). If that shows up in profiles, add §6.8's binary frame.`
   - Item 010 cut the snapshot of such a screen from 1.7 ms to 0.21 ms, by converting a cell's style only when it differs from its neighbor's (`BenchmarkSnapshot`). Encoding it to JSON takes about 0.3 ms.
-- **The client composes** pane contents at their rects, borders, the status bar, the palette and overlays, using Bubble Tea and Lipgloss.
-  - **Today** (item 012): one pane, full window. `View` returns the screen as text with SGR styles built with `x/ansi`.
-    - Palette colors stay palette indexes, RGB stays RGB, and Bubble Tea converts colors down for lesser terminals.
-    - Control characters are removed from run text first (§13).
-    - Bubble Tea's renderer compares the result with the last frame and writes only the changed cells, inside synchronized output where the terminal supports it.
-    - It uses no mouse, so the terminal's own selection keeps working.
-    - Cost for a busy 200×50 screen: about 0.5 ms to build the text plus 0.5 ms for Bubble Tea to parse it (`BenchmarkRender`).
-  - **Width rules.** Bubble Tea measures with grapheme widths when the terminal supports mode 2027 (Ghostty does) and with wcwidth otherwise, while `x/vt` always uses grapheme widths. On a terminal without 2027, a line holding "❤️" can shift after it. tmux has the same limit.
+- **The client composes** pane contents at their rects, borders, the status bar, the palette and overlays, with ultraviolet (item 014). Whether gomux's own chrome uses Lipgloss is decided when the chrome arrives.
+  - **Today:** one pane, full window, drawn cell by cell into ultraviolet's screen (`drawScreen`).
+    - **What reaches the terminal:**
+      - Ultraviolet writes only the changed cells, inside synchronized output where the terminal supports it (asked with DECRQM 2026).
+      - Palette colors stay palette indexes, RGB stays RGB, and ultraviolet converts colors down for lesser terminals.
+      - Control characters are removed from run text first (§13).
+      - It uses no mouse, so the terminal's own selection keeps working.
+    - **When it draws:** only when a screen arrives or the terminal is resized. Idle, it costs no CPU.
+    - **Cost:** a 200×50 frame in which every cell changes takes 0.65 ms and leaves 155 KB of garbage (`BenchmarkDraw`). Bubble Tea's path took 1.24 ms and 941 KB on the same frames.
+    - **Nothing is drawn until the terminal answers** its device-attributes query, or 1 s passes (`answerWait`).
+      - That query goes out after ultraviolet's own mode-2027 query, and terminals answer in order.
+      - Ultraviolet takes the 2027 answer on its own goroutine by writing to the screen, which isn't safe alongside the client's writes. Once the device attributes are back, that write is done.
+    - **Memory:** the client sets GOGC=50 and GOMAXPROCS=2, which saved 1–2 MB.
+      - Measured in tmux at 200×50: 9 MB idle, 14 MB with btop (Bubble Tea: 9 MB and 15–16 MB).
+      - `shortcut: ultraviolet keeps three full grids of 112-byte cells (1.1 MB each at 200×50), most of the live heap; a renderer that diffs lines instead is the next item.`
+  - **Width rules.** The client places every character by grapheme width, as `x/vt` does, so it lands in its pane column. Ultraviolet turns mode 2027 on where the terminal supports it (Ghostty does). On a terminal without it, a line holding "❤️" can be off by a column after it, since the terminal measures it narrower. tmux has the same limit.
   - A `proto.Run` carries text, not column positions, so the client must measure each grapheme with the same width rules as `x/vt` (ultraviolet's). For example, `x/vt` gives "❤️" (U+2764 + VS16) two columns where `wcwidth` gives one, and a mismatch shifts the rest of that line. If the two ever have to disagree, add start columns to runs (a protocol change).
 - **Input travels as events, not bytes** (decided by the prototype spike, item 002).
-  - The client receives Bubble Tea v2's key, paste and mouse events. Prefix and bound keys become commands.
+  - The client receives ultraviolet's key, paste and mouse events (the types Bubble Tea v2 wraps). Prefix and bound keys become commands.
   - Everything else goes to the server as events: key events (code, text, modifiers), paste text, and mouse events translated to pane coordinates.
   - The server feeds them to the pane's emulator (`SendKey`, `Paste`, `SendMouse`), which encodes them according to the modes the app turned on: application cursor keys, bracketed paste, mouse modes. Only the emulator knows those modes, so encoding has to happen next to it.
-  - **Keys are first reduced to what xterm sends** (`internal/term/keys.go`, item 009). Clients report combinations such as Shift+Tab, Alt+Ctrl+Backspace and Ctrl+2 as distinct keys (Bubble Tea turns on key disambiguation).
+  - **Keys are first reduced to what xterm sends** (`internal/term/keys.go`, item 009). Clients report combinations such as Shift+Tab, Alt+Ctrl+Backspace and Ctrl+2 as distinct keys (the client turns on the kitty protocol's disambiguation and xterm's modifyOtherKeys).
     - **`x/vt` v0.1.1 encodes some of them itself** (item 011): modified cursor, editing and function keys in xterm's `CSI 1;m` form, Shift+Enter, and Ctrl+Shift+letter.
     - **`keys.go` handles the rest,** which `x/vt` would send nothing or the wrong thing for:
       - Shift and Ctrl on Tab, Backspace and Escape (Shift+Tab is back-tab), and Alt+Ctrl+Backspace (`ESC ^H`);
@@ -340,8 +362,8 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
     - `TestEveryKeyCombinationTypesSomething` checks every common key with every Shift/Ctrl/Alt combination, and `TestKeysTypeWhatXtermSends` pins the bytes.
   - **Mouse events** come with the windows-and-panes item, which first uses the mouse itself (focus, wheel). Forwarding them means capturing the mouse, which turns off the outer terminal's own text selection, so item 009's review moved them there.
   - Pressing the prefix twice sends it through literally. Mouse events reach the app only if it enabled mouse mode; otherwise gomux uses them for focus and scrolling.
-  - **The ESC/alt disambiguation delay** is Bubble Tea's fixed 50 ms (ultraviolet's `DefaultEscTimeout`) on terminals without the kitty keyboard protocol. With it (Ghostty, kitty, WezTerm, iTerm2, foot, recent Alacritty), Escape arrives unambiguously and there is no delay.
-    - Accepted in item 012 instead of the ≤25 ms goal: anything shorter needs our own input reader in front of Bubble Tea.
+  - **The ESC/alt disambiguation delay** is 10 ms (`config.EscapeDelay`, item 014) on terminals without the kitty keyboard protocol. With it (Ghostty, kitty, WezTerm, iTerm2, foot, recent Alacritty), Escape arrives unambiguously and there is no delay.
+    - Measured through tmux, which lacks the protocol: Escape reaches the pane 20 ms after it is sent, a letter 9 ms. With Bubble Tea's fixed 50 ms, Escape took 60 ms.
     - tmux's default is 10 ms since 3.5 (before, 500 ms was a well-known vim annoyance).
   - **Keys carry their base and shifted codes** when the terminal reports them (the client asks for the kitty protocol's alternate keys, item 012). So Ctrl+С on a Russian layout sends `^C`, and Alt+Shift+1 sends `ESC !`.
     - Only non-ASCII keys fall back to their base key, as in kitty. ASCII keys keep their own meaning on any layout: AZERTY's `'` sits where `4` is on a US layout, and Ctrl+4 would be `^\` (SIGQUIT).
@@ -373,7 +395,7 @@ Implemented in item 003; `internal/proto/proto.go` is the reference.
   - `session.new` is a request; afterwards the connection is attached to the new session.
   - Events from server to client: `pane.screen` and `session.closed`. From client to server: `input.key`, `input.paste` and `client.resize`.
   - Events carry no `request_id` and get no reply. Events the server can't use (unknown, undecodable, or from a connection that isn't attached) are ignored.
-  - Keys carry ultraviolet's numeric key codes and modifier bits, shared by Bubble Tea v2 and `x/vt`. Ultraviolet numbers them with `iota`, so `TestKeyCodesArePinned` pins them: an upgrade that moves them is a protocol change.
+  - Keys carry ultraviolet's numeric key codes and modifier bits, shared by the client and `x/vt`. Ultraviolet numbers them with `iota`, so `TestKeyCodesArePinned` pins them: an upgrade that moves them is a protocol change.
   - `Key` also has `shifted` and `base` (item 012): the key with Shift and its US-layout key, from terminals that report alternate keys. They are optional, so protocol 1 is unchanged.
   - Error codes: `version_mismatch`, `unknown_type`, `bad_request` (malformed or invalid) and `failed` (valid, but couldn't be carried out).
 - `shortcut: screen updates are JSON too; if profiling shows encoding or bandwidth cost, add a binary frame type behind the same length prefix.`
@@ -486,9 +508,9 @@ type Plugin interface {
 | Need | Choice | Why / notes |
 |---|---|---|
 | PTY | `github.com/creack/pty` v1.1.24 | De facto standard, pure Go, Linux/macOS/BSD. No Windows, which matches the non-goal. Its `v2` tag (2023) never became a release; v1 is the maintained line.<br>The master is opened per OS: through Go's poller on Linux (closing it wakes a blocked reader), but as a blocking descriptor on macOS (closing it is postponed while a read is pending). That's why panes are killed by process-group signals (§6.6). |
-| VT emulation | `github.com/charmbracelet/x/vt` v0.1.1 | **Chosen by the prototype spike (item 002); added in item 008; v0.1.1 since item 011.** Brings in `ultraviolet`, `x/ansi` and a few small indirect modules, all pure Go. MIT, maintained by Charm, and shares its cell model (`ultraviolet`, `x/ansi`) with Bubble Tea v2.<br>• Passed every headless fixture: truecolor, alternate screen, scroll regions, wide characters and emoji, replies to DA, cursor-position and OSC 11 queries.<br>• Passed both security fixtures: it ignores title reports and clipboard reads.<br>• Encodes keys, paste and mouse by the app's modes.<br>• Worked with sh, dash, bash, zsh, fish, vim, nvim, lazygit, btop and less.<br>Caveats are in §6.3. Measured in items 010 and 011:<br>• v0.1.0 took about 6–8 MB/s of scrolling output: ultraviolet's `Buffer.DeleteLineArea` scrolls by copying every cell instead of moving whole lines.<br>• v0.1.1 (2026-11-30) moves whole lines and takes about 92 MB/s. 100 MB through a real 200×50 pane takes 3.5 s instead of 15.2 s, about what the program producing it needs on its own. It also encodes modified keys itself (§6.7).<br>• Item 011 reviewed v0.1.1's whole diff before adopting it, one day after its release: same license and dependencies, and upstream's randomized test checks its fast paths against the plain code.<br>• v0.1.1 keeps up to 4,096 grapheme clusters per emulator in a cache, each at most one 32 KB PTY read (§13).<br>• Both versions give the alternate screen its own scrollback with no API to turn it off (§6.6).<br>• Each emulator reserves a 4 MB buffer for OSC and DCS payloads, which also caps their size. Its pages are never touched, so it counts against the heap but not real memory (0.65 MB resident per 80×24 emulator). Rejected: `vito/midterm` (breaks on emoji, doesn't answer OSC 11, has no key encoder, not goroutine-safe) and `hinshun/vt10x` (unmaintained since 2022). |
-| Client UI | `charm.land/bubbletea/v2` v2.1.1 (item 012) + `charm.land/lipgloss/v2` v2.1.1 (with borders and the status bar) | **v2 chosen by the spike;** v1 has had no release since September 2025. Adding it moved ultraviolet to 2026-10-08 and `x/ansi` to v0.11.9 for the server's `x/vt` too; `x/vt`'s suite and the pinned key codes were checked on them. Its `View` is declarative (alternate screen, cursor position and shape, mouse mode), and its key events convert directly into the emulator's. Import from `charm.land/...`. Lipgloss v2's `Width`/`Height` include the border. Bubble Tea is for the interface only, not PTYs or emulation. |
-| Peer credentials | `golang.org/x/sys` v0.50.0 | Added in item 004. The Go team's own pure-Go extension of `syscall` (no cgo), already pulled in indirectly by Bubble Tea. The standard library has no peer-credential call on macOS. |
+| VT emulation | `github.com/charmbracelet/x/vt` v0.1.1 | **Chosen by the prototype spike (item 002); added in item 008; v0.1.1 since item 011.** Brings in `ultraviolet`, `x/ansi` and a few small indirect modules, all pure Go. MIT, maintained by Charm, and shares its cell model (`ultraviolet`, `x/ansi`) with the client.<br>• Passed every headless fixture: truecolor, alternate screen, scroll regions, wide characters and emoji, replies to DA, cursor-position and OSC 11 queries.<br>• Passed both security fixtures: it ignores title reports and clipboard reads.<br>• Encodes keys, paste and mouse by the app's modes.<br>• Worked with sh, dash, bash, zsh, fish, vim, nvim, lazygit, btop and less.<br>Caveats are in §6.3. Measured in items 010 and 011:<br>• v0.1.0 took about 6–8 MB/s of scrolling output: ultraviolet's `Buffer.DeleteLineArea` scrolls by copying every cell instead of moving whole lines.<br>• v0.1.1 (2026-11-30) moves whole lines and takes about 92 MB/s. 100 MB through a real 200×50 pane takes 3.5 s instead of 15.2 s, about what the program producing it needs on its own. It also encodes modified keys itself (§6.7).<br>• Item 011 reviewed v0.1.1's whole diff before adopting it, one day after its release: same license and dependencies, and upstream's randomized test checks its fast paths against the plain code.<br>• v0.1.1 keeps up to 4,096 grapheme clusters per emulator in a cache, each at most one 32 KB PTY read (§13).<br>• Both versions give the alternate screen its own scrollback with no API to turn it off (§6.6).<br>• Each emulator reserves a 4 MB buffer for OSC and DCS payloads, which also caps their size. Its pages are never touched, so it counts against the heap but not real memory (0.65 MB resident per 80×24 emulator). Rejected: `vito/midterm` (breaks on emoji, doesn't answer OSC 11, has no key encoder, not goroutine-safe) and `hinshun/vt10x` (unmaintained since 2022). |
+| Client UI | `github.com/charmbracelet/ultraviolet` (2026-10-08, item 014), already in the binary for `x/vt` | **Item 014 replaced Bubble Tea v2,** which the spike chose and item 012 used, with the library under it.<br>• **What stays the same:** the key events, the diffing renderer and the terminal handling.<br>• **What goes:** Bubble Tea's string round trip (a styled string parsed back into cells every frame) and its 60 fps render timer.<br>• **Measured in item 014:** no idle CPU (Bubble Tea: 50 ms every 10 s), half the CPU and a sixth of the garbage per frame, and a configurable escape delay (Bubble Tea's is fixed at 50 ms). Memory barely moved (§6.7).<br>• Bubble Tea had moved ultraviolet to 2026-10-08 and `x/ansi` to v0.11.9; both stay, and `x/vt`'s suite and the pinned key codes were checked on them.<br>• Ultraviolet has no tagged releases, so it is pinned by pseudo-version.<br>• Lipgloss v2 (whose `Width`/`Height` include the border) is decided when gomux's chrome arrives. |
+| Peer credentials | `golang.org/x/sys` v0.50.0 | Added in item 004. The Go team's own pure-Go extension of `syscall` (no cgo), also used by ultraviolet. The standard library has no peer-credential call on macOS. |
 | Config | `github.com/BurntSushi/toml` | `MetaData.Undecoded()` provides unknown-key warnings. |
 | System stats | `github.com/shirou/gopsutil` | Cross-platform without cgo. Imported only by the sysmon plugin. |
 | WASM plugins | `github.com/tetratelabs/wazero` | Pure Go, no cgo. Phase 8 only. |
@@ -515,6 +537,7 @@ type Plugin interface {
   - CI installs zsh and fish on ubuntu, and fish and nushell on macOS, and sets `GOMUX_REQUIRE_SHELLS` next to the install step, so nushell runs on macOS CI only.
 - **Non-functional targets** (measure, don't assume):
   - An idle server uses about 0% CPU: no timers fire when nothing changes and no client is attached.
+  - An attached client uses no CPU while nothing changes: it draws only when a screen arrives (item 014). Its memory is 9 MB idle and 14 MB with btop at 200×50. Under 10 MB is the next item's goal.
   - Typing feels no slower than in the bare terminal.
   - `yes` or `cat` of a 100 MB file in one pane keeps the UI responsive and other panes unaffected, and memory stays bounded by the scrollback setting.
   - `kill -9` on a client never affects sessions. A dead server never leaves the user's terminal in raw mode.
@@ -547,6 +570,7 @@ This is the spec's phase order with four deliberate changes, marked ⚠. Each ph
    - ✓ Cheaper snapshots and no unused scrollback: item 010.
    - ✓ `x/vt` v0.1.1, with `keys.go` reconciled with its new key encoding: item 011.
    - ✓ A single pane drawn from those snapshots by a client, plus server autostart and the `gomux new` command: item 012.
+   - ✓ Typing characters of several code points: item 013. The client on ultraviolet instead of Bubble Tea: item 014.
    - Exit: nvim, btop and fish are usable in one pane, resize works, and no zombie processes are left.
      - Checked automatically by `TestAppsRunInsideNew` (nvim and btop, where installed) and the shell matrix.
      - Checked by hand by the maintainer in Ghostty.
