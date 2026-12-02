@@ -123,6 +123,16 @@ func TestKeysTypeWhatXtermSends(t *testing.T) {
 		// where 4 is on US, and ctrl+4 would be ^\ (SIGQUIT).
 		{"ctrl+apostrophe on azerty stays itself", proto.Key{Code: '\'', Mod: ctrl, Base: '4'}, "'"},
 		{"ctrl+russian ha with base [ sends esc", proto.Key{Code: 'х', Mod: ctrl, Base: '['}, "\x1b"},
+		// A character of several code points arrives as one key with the code
+		// KeyExtended and its text (an emoji with a modifier, a flag, a joined
+		// family, the emoji form of ❤): it types its text.
+		{"heart with emoji selector", proto.Key{Code: uv.KeyExtended, Text: "❤️"}, "❤️"},
+		{"thumbs up with skin tone", proto.Key{Code: uv.KeyExtended, Text: "👍🏽"}, "👍🏽"},
+		{"flag", proto.Key{Code: uv.KeyExtended, Text: "🇮🇳"}, "🇮🇳"},
+		{"joined family", proto.Key{Code: uv.KeyExtended, Text: "👨‍👩‍👧"}, "👨‍👩‍👧"},
+		{"alt+heart", proto.Key{Code: uv.KeyExtended, Text: "❤️", Mod: alt}, "\x1b❤️"},
+		{"ctrl+heart types the heart", proto.Key{Code: uv.KeyExtended, Text: "❤️", Mod: ctrl}, "❤️"},
+		{"several code points without text type nothing", proto.Key{Code: uv.KeyExtended}, ""},
 		{"alt+shift+1 without shifted", proto.Key{Code: '1', Mod: alt | shift}, "\x1b1"},
 	}
 	kb := newKeyboard()

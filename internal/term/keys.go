@@ -36,6 +36,12 @@ func legacyKey(k proto.Key) (key vt.KeyPressEvent, seq string) {
 	code, text := k.Code, k.Text
 	mod := uv.KeyMod(k.Mod) & (uv.ModShift | uv.ModAlt | uv.ModCtrl) // the only ones legacy terminals send
 	alt := mod & uv.ModAlt
+	if code == uv.KeyExtended { // a character of several code points, e.g. 👍🏽: it types its text
+		if text != "" && alt != 0 {
+			return key, "\x1b" + text
+		}
+		return key, text // no control code exists for it, and shift is in the text
+	}
 	if c, ok := keypadKeys[code]; ok {
 		code = c
 	}
