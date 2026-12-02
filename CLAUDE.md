@@ -310,9 +310,10 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
 - **Restoring the client terminal:** however the client ends, it undoes what it set (items 012 and 014):
   - It pops the kitty keyboard flags on the alternate screen that pushed them, and turns off modifyOtherKeys.
   - It leaves the alternate screen, which puts the cursor back where it was, and turns off bracketed paste.
-  - It shows the cursor in the terminal's own style, turns grapheme widths off if it turned them on, and restores cooked mode.
+  - It shows the cursor, back in the terminal's own style if a pane changed it, turns grapheme widths off if it turned them on, and restores cooked mode.
   - **How (`Attach` in `internal/client/ui.go`):**
-    - `view.restore` writes all of it, then ultraviolet's `Terminal.Stop` restores cooked mode.
+    - If the terminal hasn't answered the start-up queries yet, it waits up to 1 s more (`awaitAnswer`). An answer arriving after the client would be typed into the user's shell.
+    - `view.restore` writes all of it, then ultraviolet's `Terminal.Stop` restores cooked mode. If `Start` itself fails, `Stop` still runs, since `Start` can fail after making the terminal raw.
     - Ultraviolet's own reset is muted (`output`), because it would move the cursor to the bottom row and `[exited]` would print there.
     - It runs in a `defer`, so a panic restores the terminal too.
     - The goroutine reading events recovers its own panics and hands them to `Attach`, which raises them once the terminal is back.
@@ -333,7 +334,7 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
 - **The client composes** pane contents at their rects, borders, the status bar, the palette and overlays, with ultraviolet (item 014). Whether gomux's own chrome uses Lipgloss is decided when the chrome arrives.
   - **Today:** one pane, full window, drawn cell by cell into ultraviolet's screen (`drawScreen`).
     - **What reaches the terminal:**
-      - Ultraviolet writes only the changed cells, inside synchronized output where the terminal supports it (asked with DECRQM 2026).
+      - Ultraviolet writes only the changed cells, inside synchronized output where the terminal supports it (asked with DECRQM 2026; reset or permanently set both count).
       - Palette colors stay palette indexes, RGB stays RGB, and ultraviolet converts colors down for lesser terminals.
       - Control characters are removed from run text first (§13).
       - It uses no mouse, so the terminal's own selection keeps working.
@@ -342,7 +343,8 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
     - **Nothing is drawn until the terminal answers** its device-attributes query, or 1 s passes (`answerWait`).
       - That query goes out after ultraviolet's own mode-2027 query, and terminals answer in order.
       - Ultraviolet takes the 2027 answer on its own goroutine by writing to the screen, which isn't safe alongside the client's writes. Once the device attributes are back, that write is done.
-    - **Memory:** the client sets GOGC=50 and GOMAXPROCS=2, which saved 1–2 MB.
+      - If the 1 s passes first, the client fixes the width method (`SetWidthMethod`), which stops ultraviolet from taking a late 2027 answer at all.
+    - **Memory:** `gomux new` sets GOGC=50 and GOMAXPROCS=2 once it starts drawing, which saved 1–2 MB.
       - Measured in tmux at 200×50: 9 MB idle, 14 MB with btop (Bubble Tea: 9 MB and 15–16 MB).
       - `shortcut: ultraviolet keeps three full grids of 112-byte cells (1.1 MB each at 200×50), most of the live heap; a renderer that diffs lines instead is the next item.`
   - **Width rules.** The client places every character by grapheme width, as `x/vt` does, so it lands in its pane column. Ultraviolet turns mode 2027 on where the terminal supports it (Ghostty does). On a terminal without it, a line holding "❤️" can be off by a column after it, since the terminal measures it narrower. tmux has the same limit.
