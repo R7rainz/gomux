@@ -64,14 +64,18 @@ func screenEvent(c *net.UnixConn, text string) {
 
 // terminal stands in for the user's terminal: Attach runs on the tty side of
 // a PTY, and the test types into its other side and keeps what Attach
-// writes there. Unless mute, it answers the device-attributes query at once,
-// as every terminal does.
+// writes there. It answers the device-attributes query after answer, as
+// every terminal does, or not at all if answer is never.
 type terminal struct {
 	tty, ptmx *os.File
 	out       testutil.Buffer
 }
 
-func newTerminal(t *testing.T, mute bool) *terminal {
+const never = -1
+
+const da1Answer = "\x1b[?62;22c"
+
+func newTerminal(t *testing.T, answer time.Duration) *terminal {
 	t.Helper()
 	ptmx, tty, err := pty.Open()
 	if err != nil {
@@ -85,13 +89,13 @@ func newTerminal(t *testing.T, mute bool) *terminal {
 	go func() {
 		defer close(done)
 		buf := make([]byte, 32<<10)
-		answered := mute
+		answered := answer == never
 		for {
 			n, err := ptmx.Read(buf)
 			tm.out.Write(buf[:n])
 			if !answered && strings.Contains(tm.out.String(), ansi.RequestPrimaryDeviceAttributes) {
 				answered = true
-				_, _ = ptmx.WriteString("\x1b[?62;22c")
+				time.AfterFunc(answer, func() { _, _ = ptmx.WriteString(da1Answer) }) // a slow link
 			}
 			if err != nil {
 				return
@@ -149,7 +153,7 @@ func waitEnded(t *testing.T, ended <-chan string) string {
 // Input reaches the server as events, in the order it was typed.
 func TestAttachSendsInputInOrder(t *testing.T) {
 	c, got := attached(t, nil)
-	tm := newTerminal(t, false)
+	tm := newTerminal(t, 0)
 	tm.attach(t, c)
 	steps := []struct {
 		typed string // as the terminal sends it; "" to resize it instead
@@ -214,7 +218,7 @@ func TestAttachEndsAndRestoresTheTerminal(t *testing.T) {
 				<-drawnc
 				tc.end(c)
 			})
-			tm := newTerminal(t, false)
+			tm := newTerminal(t, 0)
 			ended := tm.attach(t, c)
 			tm.waitFor(t, "hello")
 			close(drawnc)
@@ -234,16 +238,87 @@ func TestAttachEndsAndRestoresTheTerminal(t *testing.T) {
 }
 
 // Nothing is drawn until the terminal has answered Attach's queries, and a
-// terminal that never answers is drawn on anyway, after answerWait.
+// terminal that never answers is drawn on anyway, after answerWait. From
+// then on, a late answer about grapheme widths (mode 2027) changes nothing:
+// ultraviolet would take it on its own goroutine, writing to the screen this
+// one draws on.
 func TestAttachDrawsOnATerminalThatNeverAnswers(t *testing.T) {
-	c, _ := attached(t, func(c *net.UnixConn) { screenEvent(c, "hello") })
-	tm := newTerminal(t, true)
+	c, got := attached(t, func(c *net.UnixConn) { screenEvent(c, "hello") })
+	tm := newTerminal(t, never)
 	start := time.Now()
 	tm.attach(t, c)
 	tm.waitFor(t, "hello")
 	if d := time.Since(start); d < answerWait {
 		t.Errorf("drew after %v, before the terminal answered or %v passed", d, answerWait)
 	}
+
+	// Ultraviolet handles input in order, so once z arrives, the answer
+	// before it has been handled.
+	if _, err := tm.ptmx.WriteString("\x1b[?2027;2$yz"); err != nil {
+		t.Fatal(err)
+	}
+	for m := next(t, got); m.Type != proto.TypeInputKey; m = next(t, got) {
+	}
+	if strings.Contains(tm.out.String(), ansi.SetModeUnicodeCore) {
+		t.Error("a late answer turned grapheme widths on")
+	}
+}
+
+// Answers to Attach's queries that come after the session ended must not
+// reach the user's shell: Attach waits for them before giving the terminal
+// back, where they would be typed in, and echoed.
+func TestAttachWaitsForTheTerminalsAnswers(t *testing.T) {
+	c, _ := attached(t, func(c *net.UnixConn) {
+		_ = proto.Write(c, proto.Message{Version: proto.Version, Type: proto.TypeSessionClosed})
+	})
+	tm := newTerminal(t, 300*time.Millisecond)
+	if e := waitEnded(t, tm.attach(t, c)); e != Exited {
+		t.Fatalf("ended %q, want %q", e, Exited)
+	}
+	time.Sleep(500 * time.Millisecond) // observation window: a late answer would be echoed in it
+	if out := tm.out.String(); strings.Contains(out, da1Answer[2:]) {
+		t.Errorf("the answer reached the shell: %q", out[strings.LastIndex(out, ansi.ShowCursor):])
+	}
+}
+
+// A terminal that fails while Attach starts (here, its output) is given back
+// out of raw mode: what is typed is echoed again.
+func TestAttachRestoresTheTerminalWhenItCantStart(t *testing.T) {
+	c, _ := attached(t, nil)
+	// The tty is never closed: ultraviolet's goroutines may still read its
+	// descriptor after a failed Start, and nothing waits for them.
+	ptmx, tty, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ptmx.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close() // writing to w fails
+	defer w.Close()
+	if _, err := c.Attach(tty, w, []string{"TERM=xterm-256color"}); err == nil {
+		t.Fatal("Attach started on a terminal it can't write to")
+	}
+
+	if _, err := ptmx.WriteString("echo-check\n"); err != nil {
+		t.Fatal(err)
+	}
+	var echo testutil.Buffer
+	go func() {
+		buf := make([]byte, 256)
+		for !strings.Contains(echo.String(), "echo-check") {
+			n, err := ptmx.Read(buf)
+			echo.Write(buf[:n])
+			if err != nil {
+				return
+			}
+		}
+	}()
+	testutil.Eventually(t, 5*time.Second, "what was typed to be echoed", func() bool {
+		return strings.Contains(echo.String(), "echo-check")
+	})
 }
 
 // restore undoes exactly what was done to the terminal.
@@ -256,7 +331,7 @@ func TestRestoreUndoesWhatWasSet(t *testing.T) {
 	}{
 		{"before the terminal answered", func(v *view) { v.ready = false }, ansi.ShowCursor},
 		{"after", func(*view) {}, ready + ansi.ShowCursor},
-		{"a cursor style set by the pane", func(v *view) { v.scr.SetCursorStyle(uv.CursorBar, true) },
+		{"a cursor style sent, even a blinking block", func(v *view) { v.styled = true },
 			ansi.ResetModifyOtherKeys + ansi.PopKittyKeyboard(1) + ansi.SetCursorStyle(0) +
 				ansi.ResetModeAltScreenSaveCursor + ansi.ResetModeBracketedPaste + ansi.ShowCursor},
 		{"grapheme widths turned on", func(v *view) { v.unicodeCore = true }, ready + ansi.ResetModeUnicodeCore + ansi.ShowCursor},
@@ -269,5 +344,30 @@ func TestRestoreUndoesWhatWasSet(t *testing.T) {
 				t.Errorf("got  %q\nwant %q", got, c.want)
 			}
 		})
+	}
+}
+
+// Synchronized output is used where the terminal supports it and it is not
+// already on for someone else; grapheme widths are turned off at the end
+// only if ultraviolet turned them on.
+func TestModeReports(t *testing.T) {
+	cases := []struct {
+		report                uv.ModeReportEvent
+		wantSync, wantUnicode bool
+	}{
+		{uv.ModeReportEvent{Mode: ansi.ModeSynchronizedOutput, Value: ansi.ModeReset}, true, false},
+		{uv.ModeReportEvent{Mode: ansi.ModeSynchronizedOutput, Value: ansi.ModePermanentlySet}, true, false},
+		{uv.ModeReportEvent{Mode: ansi.ModeSynchronizedOutput, Value: ansi.ModeSet}, false, false},
+		{uv.ModeReportEvent{Mode: ansi.ModeSynchronizedOutput, Value: ansi.ModeNotRecognized}, false, false},
+		{uv.ModeReportEvent{Mode: ansi.ModeUnicodeCore, Value: ansi.ModeReset}, false, true},
+		{uv.ModeReportEvent{Mode: ansi.ModeUnicodeCore, Value: ansi.ModeSet}, false, false},
+	}
+	for _, c := range cases {
+		v := &view{}
+		v.mode(c.report)
+		if v.sync != c.wantSync || v.unicodeCore != c.wantUnicode {
+			t.Errorf("mode %d reported %d: sync %v, grapheme widths ours %v; want %v, %v",
+				c.report.Mode, c.report.Value, v.sync, v.unicodeCore, c.wantSync, c.wantUnicode)
+		}
 	}
 }

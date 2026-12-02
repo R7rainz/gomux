@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
@@ -47,20 +46,19 @@ type (
 // connection drops or the client is told to stop. The terminal is restored
 // before Attach returns how it ended, or before a panic goes on.
 func (c *Conn) Attach(in, out *os.File, env []string) (_ string, err error) {
-	// This process only draws: collect each frame's garbage sooner, and keep
-	// fewer per-CPU caches of free memory (brief 014 measured both).
-	debug.SetGCPercent(50)
-	runtime.GOMAXPROCS(2)
 	o := &output{File: out}
 	t := uv.NewTerminal(uv.NewConsole(in, o, env), &uv.Options{EventTimeout: config.EscapeDelay, LookupKeys: true})
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(stop)
 	if err := t.Start(); err != nil {
+		o.muted.Store(true)
+		_ = t.Stop() // Start can fail after making the terminal raw
 		return "", err
 	}
 	v := &view{scr: t.Screen()}
 	defer func() {
+		v.awaitAnswer(t.Events())
 		o.muted.Store(true) // ultraviolet's own reset would move the cursor to the bottom row
 		if _, werr := out.WriteString(v.restore()); err == nil {
 			err = werr
@@ -79,7 +77,7 @@ func (c *Conn) Attach(in, out *os.File, env []string) (_ string, err error) {
 	if _, err := t.Write([]byte(ansi.RequestModeSynchronizedOutput + ansi.RequestPrimaryDeviceAttributes)); err != nil {
 		return "", err
 	}
-	answered := time.After(answerWait)
+	late := time.After(answerWait)
 
 	events := make(chan any) // from the server: a proto.Screen, ended or crashed
 	done := make(chan struct{})
@@ -100,9 +98,15 @@ func (c *Conn) Attach(in, out *os.File, env []string) (_ string, err error) {
 			case uv.ModeReportEvent:
 				v.mode(ev)
 			case uv.PrimaryDeviceAttributesEvent:
+				v.answered = true
 				err = v.start()
 			}
-		case <-answered:
+		case <-late:
+			if !v.ready {
+				// From now on ultraviolet must not take a mode-2027 answer by
+				// writing to the screen: fixing the width method stops it.
+				v.scr.SetWidthMethod(ansi.WcWidth)
+			}
 			err = v.start()
 		case ev := <-events:
 			switch ev := ev.(type) {
@@ -176,7 +180,9 @@ type view struct {
 	scr         *uv.TerminalScreen
 	screen      proto.Screen
 	cols, rows  int  // the terminal's size
-	ready       bool // the terminal has answered, so the screen is this goroutine's
+	answered    bool // the terminal answered the start-up queries
+	ready       bool // set up and drawing: the screen is this goroutine's
+	styled      bool // a cursor style was sent, so the terminal's own goes back at the end
 	sync        bool // the terminal can synchronize output (mode 2026)
 	unicodeCore bool // ultraviolet turned on grapheme widths (mode 2027), so they go off at the end
 }
@@ -216,7 +222,7 @@ func (v *view) resize(cols, rows int) error {
 
 func (v *view) mode(r uv.ModeReportEvent) {
 	switch {
-	case r.Mode == ansi.ModeSynchronizedOutput && r.Value == ansi.ModeReset: // supported, and off
+	case r.Mode == ansi.ModeSynchronizedOutput && (r.Value == ansi.ModeReset || r.Value == ansi.ModePermanentlySet):
 		v.sync = true
 		if v.ready {
 			v.scr.SetSynchronizedUpdates(true)
@@ -226,12 +232,29 @@ func (v *view) mode(r uv.ModeReportEvent) {
 	}
 }
 
+// awaitAnswer waits, briefly, for the terminal's answer to the start-up
+// queries if it hasn't come yet: arriving after the client, it would be
+// typed into the user's shell.
+func (v *view) awaitAnswer(events <-chan uv.Event) {
+	timeout := time.After(answerWait)
+	for !v.answered {
+		select {
+		case ev := <-events:
+			_, v.answered = ev.(uv.PrimaryDeviceAttributesEvent)
+		case <-timeout:
+			return
+		}
+	}
+}
+
 // draw writes what changed on the screen to the terminal.
 func (v *view) draw() error {
 	if !v.ready {
 		return nil
 	}
-	placeCursor(v.scr, v.screen)
+	if placeCursor(v.scr, v.screen) {
+		v.styled = true
+	}
 	return v.scr.Display(uv.DrawableFunc(func(scr uv.Screen, _ uv.Rectangle) { drawScreen(scr, v.screen) }))
 }
 
@@ -243,7 +266,7 @@ func (v *view) restore() string {
 	var b strings.Builder
 	if v.ready {
 		b.WriteString(ansi.ResetModifyOtherKeys + ansi.PopKittyKeyboard(1))
-		if shape, blink := v.scr.CursorStyle(); shape != uv.CursorBlock || !blink {
+		if v.styled {
 			b.WriteString(ansi.SetCursorStyle(0))
 		}
 		b.WriteString(ansi.ResetModeAltScreenSaveCursor + ansi.ResetModeBracketedPaste)
