@@ -3,10 +3,19 @@ package client
 import (
 	"encoding/json"
 	"fmt"
-	"io"
+	"os"
+	"os/signal"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
 
-	tea "charm.land/bubbletea/v2"
+	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 
+	"github.com/R7rainz/gomux/internal/config"
 	"github.com/R7rainz/gomux/internal/proto"
 )
 
@@ -15,52 +24,136 @@ import (
 const (
 	Exited       = "exited"        // the session's program exited
 	ServerExited = "server exited" // the connection to the server dropped
+	Terminated   = "terminated"    // the client was told to stop (SIGTERM, SIGINT)
 )
 
+// answerWait is how long Attach waits for the terminal to answer its
+// start-up queries before drawing anyway. Terminals answer at once; this only
+// covers one that never does.
+const answerWait = time.Second
+
+// What readEvents passes on besides screens.
 type (
-	screenMsg proto.Screen
-	closedMsg struct{}
-	goneMsg   struct{ err error }
+	ended   string // how the session ended
+	crashed struct {
+		v  any
+		at []byte
+	} // a panic, and its stack
 )
 
 // Attach shows the session this connection is attached to (after
-// session.new) on the terminal in and out, and sends it the user's keys,
-// pastes and size, until the session ends or the connection drops. Bubble
-// Tea restores the terminal before Attach returns how it ended: Exited or
-// ServerExited.
-func (c *Conn) Attach(in io.Reader, out io.Writer) (string, error) {
-	m := &model{conn: c}
-	p := tea.NewProgram(m, tea.WithInput(in), tea.WithOutput(out))
-	go c.readEvents(p)
-	if _, err := p.Run(); err != nil {
+// session.new) on the terminal in and out, whose environment is env, and
+// sends it the user's keys, pastes and size, until the session ends, the
+// connection drops or the client is told to stop. The terminal is restored
+// before Attach returns how it ended, or before a panic goes on.
+func (c *Conn) Attach(in, out *os.File, env []string) (_ string, err error) {
+	// This process only draws: collect each frame's garbage sooner, and keep
+	// fewer per-CPU caches of free memory (brief 014 measured both).
+	debug.SetGCPercent(50)
+	runtime.GOMAXPROCS(2)
+	o := &output{File: out}
+	t := uv.NewTerminal(uv.NewConsole(in, o, env), &uv.Options{EventTimeout: config.EscapeDelay, LookupKeys: true})
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(stop)
+	if err := t.Start(); err != nil {
 		return "", err
 	}
-	return m.ended, nil
+	v := &view{scr: t.Screen()}
+	defer func() {
+		o.muted.Store(true) // ultraviolet's own reset would move the cursor to the bottom row
+		if _, werr := out.WriteString(v.restore()); err == nil {
+			err = werr
+		}
+		if serr := t.Stop(); err == nil {
+			err = serr
+		}
+	}()
+
+	// Start asked the terminal whether it measures characters by grapheme
+	// (mode 2027), and ultraviolet takes the answer on its own goroutine by
+	// writing to the screen, which isn't safe alongside this one. So the
+	// screen stays untouched until the terminal answers a later question:
+	// its device attributes, which every terminal reports. Whether it can
+	// synchronize output (mode 2026) is asked on the way.
+	if _, err := t.Write([]byte(ansi.RequestModeSynchronizedOutput + ansi.RequestPrimaryDeviceAttributes)); err != nil {
+		return "", err
+	}
+	answered := time.After(answerWait)
+
+	events := make(chan any) // from the server: a proto.Screen, ended or crashed
+	done := make(chan struct{})
+	defer close(done)
+	go c.readEvents(events, done)
+	for {
+		var err error
+		select {
+		case ev := <-t.Events():
+			switch ev := ev.(type) {
+			case uv.KeyPressEvent:
+				c.send(proto.TypeInputKey, keyOf(ev))
+			case uv.PasteEvent:
+				c.send(proto.TypeInputPaste, proto.Paste{Text: ev.Content})
+			case uv.WindowSizeEvent:
+				c.send(proto.TypeClientResize, proto.Size{Cols: ev.Width, Rows: ev.Height})
+				err = v.resize(ev.Width, ev.Height)
+			case uv.ModeReportEvent:
+				v.mode(ev)
+			case uv.PrimaryDeviceAttributesEvent:
+				err = v.start()
+			}
+		case <-answered:
+			err = v.start()
+		case ev := <-events:
+			switch ev := ev.(type) {
+			case proto.Screen:
+				err = v.show(ev)
+			case ended:
+				return string(ev), nil
+			case crashed:
+				panic(fmt.Sprintf("reading events: %v\n\n%s", ev.v, ev.at))
+			}
+		case <-stop:
+			return Terminated, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
 }
 
-// readEvents passes the server's events to p until the session ends or the
-// connection drops. It runs outside Bubble Tea's own panic recovery, so it
-// recovers itself: the program must still quit and restore the terminal.
-func (c *Conn) readEvents(p *tea.Program) {
+// readEvents passes the server's events to events until the session ends,
+// the connection drops or done closes. A panic in this goroutine would end
+// the client with the terminal still raw, so it is passed on for Attach to
+// raise once the terminal is restored.
+func (c *Conn) readEvents(events chan<- any, done <-chan struct{}) {
+	send := func(ev any) bool {
+		select {
+		case events <- ev:
+			return true
+		case <-done:
+			return false
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
-			p.Send(goneMsg{fmt.Errorf("reading events: %v", r)})
+			send(crashed{r, debug.Stack()})
 		}
 	}()
 	for {
 		m, err := proto.Read(c.c)
 		if err != nil {
-			p.Send(goneMsg{err})
+			send(ended(ServerExited))
 			return
 		}
 		switch m.Type {
 		case proto.TypePaneScreen:
 			var s proto.Screen
-			if json.Unmarshal(m.Payload, &s) == nil {
-				p.Send(screenMsg(s))
+			if json.Unmarshal(m.Payload, &s) == nil && !send(s) {
+				return
 			}
 		case proto.TypeSessionClosed:
-			p.Send(closedMsg{})
+			send(ended(Exited))
 			return
 		}
 	}
@@ -76,71 +169,112 @@ func (c *Conn) send(typ string, payload any) {
 	_ = proto.Write(c.c, proto.Message{Version: proto.Version, Type: typ, Payload: b})
 }
 
-// model is the attached session as Bubble Tea sees it: the pane's latest
-// screen, drawn full-window.
-type model struct {
-	conn   *Conn
-	screen proto.Screen
-	ended  string
-}
-
-func (m *model) Init() tea.Cmd { return nil }
-
-// Update sends input to the server as it arrives. Writing here, on Bubble
-// Tea's one update goroutine, keeps keys, pastes and sizes in order; a
-// command per event would run concurrently and could reorder them.
-func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case screenMsg:
-		m.screen = proto.Screen(msg)
-	case closedMsg:
-		m.ended = Exited
-		return m, tea.Quit
-	case goneMsg:
-		m.ended = ServerExited
-		return m, tea.Quit
-	case tea.KeyPressMsg:
-		m.conn.send(proto.TypeInputKey, keyOf(msg))
-	case tea.PasteMsg:
-		m.conn.send(proto.TypeInputPaste, proto.Paste{Text: msg.Content})
-	case tea.WindowSizeMsg:
-		m.conn.send(proto.TypeClientResize, proto.Size{Cols: msg.Width, Rows: msg.Height})
-	}
-	return m, nil
-}
-
-// View draws the screen on the alternate screen. The mouse stays the
+// view is the user's terminal while attached: the pane's latest screen,
+// drawn full-window on the alternate screen. The mouse stays the
 // terminal's, so its own text selection keeps working (CLAUDE.md §6.7).
-func (m *model) View() tea.View {
-	v := tea.NewView(render(m.screen))
-	v.AltScreen = true
-	v.KeyboardEnhancements.ReportAlternateKeys = true // base and shifted codes for keyOf
-	v.Cursor = cursorOf(m.screen)
-	return v
+type view struct {
+	scr         *uv.TerminalScreen
+	screen      proto.Screen
+	cols, rows  int  // the terminal's size
+	ready       bool // the terminal has answered, so the screen is this goroutine's
+	sync        bool // the terminal can synchronize output (mode 2026)
+	unicodeCore bool // ultraviolet turned on grapheme widths (mode 2027), so they go off at the end
 }
 
-// cursorOf places the cursor where the pane has it, or hides it.
-func cursorOf(s proto.Screen) *tea.Cursor {
-	c := s.Cursor
-	if c.Hidden || s.Cols < 1 || s.Rows < 1 {
+// start sets the terminal up and draws, once.
+func (v *view) start() error {
+	if v.ready {
 		return nil
 	}
-	cur := tea.NewCursor(min(max(c.X, 0), s.Cols-1), min(max(c.Y, 0), s.Rows-1))
-	cur.Shape = cursorShapes[c.Shape] // unknown: a block
-	cur.Blink = c.Blink
-	return cur
+	v.ready = true
+	v.scr.SetSynchronizedUpdates(v.sync)
+	v.scr.EnterAltScreen()
+	v.scr.EnableBracketedPaste()
+	// Distinct codes for keys such as shift+tab and ctrl+i, and the shifted and
+	// base keys that keyOf passes on, from terminals that can (kitty's protocol,
+	// or xterm's modifyOtherKeys).
+	_, _ = v.scr.WriteString(ansi.SetModifyOtherKeys2 + ansi.PushKittyKeyboard(ansi.KittyDisambiguateEscapeCodes|ansi.KittyReportAlternateKeys))
+	if v.cols > 0 && v.rows > 0 {
+		v.scr.Resize(v.cols, v.rows)
+	}
+	return v.draw()
 }
 
-var cursorShapes = map[proto.CursorShape]tea.CursorShape{
-	proto.CursorBlock:     tea.CursorBlock,
-	proto.CursorUnderline: tea.CursorUnderline,
-	proto.CursorBar:       tea.CursorBar,
+func (v *view) show(s proto.Screen) error {
+	v.screen = s
+	return v.draw()
+}
+
+func (v *view) resize(cols, rows int) error {
+	v.cols, v.rows = cols, rows
+	if !v.ready {
+		return nil
+	}
+	v.scr.Resize(cols, rows)
+	return v.draw()
+}
+
+func (v *view) mode(r uv.ModeReportEvent) {
+	switch {
+	case r.Mode == ansi.ModeSynchronizedOutput && r.Value == ansi.ModeReset: // supported, and off
+		v.sync = true
+		if v.ready {
+			v.scr.SetSynchronizedUpdates(true)
+		}
+	case r.Mode == ansi.ModeUnicodeCore && r.Value == ansi.ModeReset:
+		v.unicodeCore = true
+	}
+}
+
+// draw writes what changed on the screen to the terminal.
+func (v *view) draw() error {
+	if !v.ready {
+		return nil
+	}
+	placeCursor(v.scr, v.screen)
+	return v.scr.Display(uv.DrawableFunc(func(scr uv.Screen, _ uv.Rectangle) { drawScreen(scr, v.screen) }))
+}
+
+// restore undoes what start and ultraviolet did to the terminal, as Bubble
+// Tea did: the keyboard flags popped on the screen that pushed them, the
+// main screen back with the cursor where it was, and the cursor shown in the
+// terminal's own style.
+func (v *view) restore() string {
+	var b strings.Builder
+	if v.ready {
+		b.WriteString(ansi.ResetModifyOtherKeys + ansi.PopKittyKeyboard(1))
+		if shape, blink := v.scr.CursorStyle(); shape != uv.CursorBlock || !blink {
+			b.WriteString(ansi.SetCursorStyle(0))
+		}
+		b.WriteString(ansi.ResetModeAltScreenSaveCursor + ansi.ResetModeBracketedPaste)
+	}
+	if v.unicodeCore {
+		b.WriteString(ansi.ResetModeUnicodeCore)
+	}
+	b.WriteString(ansi.ShowCursor)
+	return b.String()
+}
+
+// output is the user's terminal as ultraviolet writes to it, muted once
+// Attach restores the terminal itself: ultraviolet's own reset, on Stop,
+// moves the cursor to the bottom row, which would print "[exited]" there
+// rather than below the user's last command.
+type output struct {
+	*os.File
+	muted atomic.Bool
+}
+
+func (o *output) Write(p []byte) (int, error) {
+	if o.muted.Load() {
+		return len(p), nil
+	}
+	return o.File.Write(p)
 }
 
 // keyOf is a key press as the server takes it: ultraviolet's key codes and
-// modifier bits, which Bubble Tea and the server's emulator share (pinned by
+// modifier bits, which the server's emulator shares (pinned by
 // TestKeyCodesArePinned), with the shifted and base codes that terminals
 // with the kitty keyboard protocol report.
-func keyOf(k tea.KeyPressMsg) proto.Key {
+func keyOf(k uv.KeyPressEvent) proto.Key {
 	return proto.Key{Code: k.Code, Text: k.Text, Mod: uint16(k.Mod), Shifted: k.ShiftedCode, Base: k.BaseCode}
 }

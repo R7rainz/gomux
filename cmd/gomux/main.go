@@ -146,7 +146,7 @@ func cmdNew(args []string, stdout io.Writer) error {
 	}); err != nil {
 		return err
 	}
-	ended, err := conn.Attach(os.Stdin, os.Stdout)
+	ended, err := conn.Attach(os.Stdin, os.Stdout, os.Environ())
 	if err != nil {
 		return err
 	}

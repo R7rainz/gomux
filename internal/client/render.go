@@ -3,59 +3,72 @@ package client
 import (
 	"image/color"
 	"strconv"
-	"strings"
 
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/R7rainz/gomux/internal/proto"
 )
 
-// render draws s as text for Bubble Tea's renderer: one line per row, each
-// run with its own SGR style. The text comes from pane output, so control
-// characters are removed: the user's terminal would act on them
-// (CLAUDE.md §13).
-func render(s proto.Screen) string {
-	var b strings.Builder
+// drawScreen writes s into scr's cells. Run text comes from pane output, so
+// control characters are removed: the user's terminal would act on them
+// (CLAUDE.md §13). Characters are measured as the server's emulator measures
+// them, by grapheme, so each lands in the column it has in the pane. Cells
+// past a line's runs are left as they are: the caller clears them.
+func drawScreen(scr uv.Screen, s proto.Screen) {
+	var c uv.Cell // SetCell copies it, so one serves every cell
 	for y, line := range s.Lines {
-		if y > 0 {
-			b.WriteByte('\n')
-		}
+		x := 0
 		for _, r := range line {
-			text := Printable(r.Text)
-			if r.Style == (proto.Style{}) {
-				b.WriteString(text)
-				continue
+			c.Style = styleOf(r.Style)
+			for text := Printable(r.Text); text != ""; text = text[len(c.Content):] {
+				c.Content, c.Width = ansi.FirstGraphemeCluster(text, ansi.GraphemeWidth)
+				if c.Content == "" {
+					break
+				}
+				if c.Width > 0 {
+					scr.SetCell(x, y, &c)
+					x += c.Width
+				}
 			}
-			b.WriteString(sgr(r.Style))
-			b.WriteString(text)
-			b.WriteString(ansi.ResetStyle)
 		}
 	}
-	return b.String()
 }
 
-// sgr is the escape sequence that sets st. Values it doesn't know (from a
-// newer server) are left out.
-func sgr(st proto.Style) string {
-	var s ansi.Style
+// placeCursor shows the cursor where the pane has it, in its shape, or hides
+// it. Only what changed is written to the terminal.
+func placeCursor(scr *uv.TerminalScreen, s proto.Screen) {
+	c := s.Cursor
+	if c.Hidden || s.Cols < 1 || s.Rows < 1 {
+		if scr.CursorVisible() {
+			scr.HideCursor()
+		}
+		return
+	}
+	scr.SetCursorPosition(min(max(c.X, 0), s.Cols-1), min(max(c.Y, 0), s.Rows-1))
+	if shape, blink := scr.CursorStyle(); shape != cursorShapes[c.Shape] || blink != c.Blink {
+		scr.SetCursorStyle(cursorShapes[c.Shape], c.Blink) // unknown: a block
+	}
+	if !scr.CursorVisible() {
+		scr.ShowCursor()
+	}
+}
+
+// styleOf is st as ultraviolet draws it. Values it doesn't know (from a newer
+// server) are left out.
+func styleOf(st proto.Style) uv.Style {
+	s := uv.Style{
+		Fg:             colorOf(st.Fg),
+		Bg:             colorOf(st.Bg),
+		UnderlineColor: colorOf(st.UnderlineColor),
+		Underline:      underlines[st.Underline],
+	}
 	for _, a := range attrs {
-		if st.Attrs&a.attr != 0 {
-			s = a.set(s)
+		if st.Attrs&a.from != 0 {
+			s.Attrs |= a.to
 		}
 	}
-	if u, ok := underlines[st.Underline]; ok {
-		s = s.UnderlineStyle(u)
-	}
-	if c := colorOf(st.Fg); c != nil {
-		s = s.ForegroundColor(c)
-	}
-	if c := colorOf(st.Bg); c != nil {
-		s = s.BackgroundColor(c)
-	}
-	if c := colorOf(st.UnderlineColor); c != nil {
-		s = s.UnderlineColor(c)
-	}
-	return s.String()
+	return s
 }
 
 // colorOf turns a protocol color into what x/ansi writes: palette entries as
@@ -78,24 +91,30 @@ func colorOf(c proto.Color) color.Color {
 	}
 }
 
+// The mappings from the protocol's values to ultraviolet's.
 var (
 	attrs = []struct {
-		attr proto.Attr
-		set  func(ansi.Style) ansi.Style
+		from proto.Attr
+		to   uint8
 	}{
-		{proto.AttrBold, ansi.Style.Bold},
-		{proto.AttrFaint, ansi.Style.Faint},
-		{proto.AttrItalic, func(s ansi.Style) ansi.Style { return s.Italic(true) }},
-		{proto.AttrBlink, func(s ansi.Style) ansi.Style { return s.Blink(true) }},
-		{proto.AttrReverse, func(s ansi.Style) ansi.Style { return s.Reverse(true) }},
-		{proto.AttrConceal, func(s ansi.Style) ansi.Style { return s.Conceal(true) }},
-		{proto.AttrStrikethrough, func(s ansi.Style) ansi.Style { return s.Strikethrough(true) }},
+		{proto.AttrBold, uv.AttrBold},
+		{proto.AttrFaint, uv.AttrFaint},
+		{proto.AttrItalic, uv.AttrItalic},
+		{proto.AttrBlink, uv.AttrBlink},
+		{proto.AttrReverse, uv.AttrReverse},
+		{proto.AttrConceal, uv.AttrConceal},
+		{proto.AttrStrikethrough, uv.AttrStrikethrough},
 	}
-	underlines = map[proto.Underline]ansi.Underline{
-		proto.UnderlineSingle: ansi.UnderlineSingle,
-		proto.UnderlineDouble: ansi.UnderlineDouble,
-		proto.UnderlineCurly:  ansi.UnderlineCurly,
-		proto.UnderlineDotted: ansi.UnderlineDotted,
-		proto.UnderlineDashed: ansi.UnderlineDashed,
+	underlines = map[proto.Underline]uv.Underline{
+		proto.UnderlineSingle: uv.UnderlineSingle,
+		proto.UnderlineDouble: uv.UnderlineDouble,
+		proto.UnderlineCurly:  uv.UnderlineCurly,
+		proto.UnderlineDotted: uv.UnderlineDotted,
+		proto.UnderlineDashed: uv.UnderlineDashed,
+	}
+	cursorShapes = map[proto.CursorShape]uv.CursorShape{
+		proto.CursorBlock:     uv.CursorBlock,
+		proto.CursorUnderline: uv.CursorUnderline,
+		proto.CursorBar:       uv.CursorBar,
 	}
 )
