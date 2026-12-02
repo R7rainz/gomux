@@ -329,7 +329,7 @@ It also brings:
 - [ ] nvim, btop and fish are usable in one pane (Phase 2's exit, with you checking by hand). The automated part passes: nvim and btop in `TestAppsRunInsideNew`, fish in the shell matrix. Your check in Ghostty is still to come.
 - [x] CLAUDE.md updated (see Design)
 - [x] `go test -race ./...` and `govulncheck ./...` pass; `/security-review` and `/code-review` findings fixed or rejected with a reason here
-- [ ] CI green; merged with Rebase and merge
+- [x] CI green; merged with Rebase and merge (PR #9)
 
 ## Open questions
 
