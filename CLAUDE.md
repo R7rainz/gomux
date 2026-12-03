@@ -28,7 +28,9 @@ It works over SSH if installed on the remote host, but SSH use does not drive de
     - Legacy encoding only, with no kitty keyboard protocol (§6.7).
     - Ctrl on non-Latin layouts and Alt+Shift+digit: the `gomux new` item.
     - Without the kitty protocol, ESC followed at once by a character of several code points (Alt+👍🏽, or Escape just before an emoji) loses both. Ultraviolet's decoder clears the text when it marks a key as Alt, so it's an upstream limit (item 013).
-    - The backtick is the prefix (§6.7), so typing one takes two presses. On layouts where it's a dead key (German, US-International), the prefix itself takes two strokes, `` ` `` then Space, until the config file can change it (Phase 6).
+    - The backtick is the prefix (§6.7), so typing one takes two presses. Until the config file can change the prefix (Phase 6):
+      - on layouts where it's a dead key (German, US-International), the prefix itself takes two strokes, `` ` `` then Space;
+      - on non-Latin layouts (Russian, Greek), the prefix is typed on the Latin layout. gomux matches the character, not the key's US position, so a letter on that key, such as ё, stays a letter (brief 015).
   - **Scrollback and search:** gomux's own, in Phase 5.
   - **Mouse:** the windows-and-panes item.
   - **Images:** a non-goal (§5).
@@ -232,9 +234,12 @@ Dependencies point one way: `client → proto, sock, config`; `server → proto,
 ### 6.3 Concurrency
 
 - **One event-loop goroutine** in the server owns every session, window, pane and layout. Client connections and panes talk to it over channels, and it never blocks on I/O or on a client. This replaces lock-per-struct designs.
-  - Starting a pane's process (fork and exec, milliseconds) runs in the loop. `Kill`, which can take seconds, runs only at shutdown.
+  - Starting a pane's process (fork and exec, milliseconds) runs in the loop. `Kill`, which can take seconds, never does: it runs at shutdown and, for `session.kill`, on a goroutine of its own.
   - **Shutdown order** (`kill-server`, SIGTERM, SIGINT, or the last session ending): close the listener, which removes the socket; kill every pane in parallel, and wait for any `session.kill` still running; close every client's outbox. Each connection then gets 1 s to send what is left before it closes, so when `kill-server` returns, every pane is gone.
-  - **Killing one session** (`session.kill`, item 015): the loop starts the pane's `Kill` on a goroutine the server owns (`kills`, waited for at shutdown) and goes on serving. The caller's reply waits in the session (`killers`) and is sent by the session's normal end, once the pane is `Done`, so `gomux kill` returns when the programs are gone. A second kill of the same session waits for the same end.
+  - **Killing one session** (`session.kill`, item 015): the loop starts the pane's `Kill` on a goroutine the server owns (`kills`, waited for at shutdown) and goes on serving.
+    - The caller's reply waits in the session (`killers`). It is sent once the session has ended (its pane is `Done`) and `Kill` has returned, whichever comes last. `Kill` waits for the pane's whole process group, which can outlive the main program by its 2 s grace, so `gomux kill` returns when the programs are gone.
+    - A second kill of the same session waits for the same moment. Meanwhile nobody can attach to the session.
+    - The server stops with its last session only once every kill has returned, so the replies go out first.
 - **Each pane's `term.Term`** (item 006) owns three goroutines:
   - **reader:** continuously drains the PTY master into `Spec.Output` (the pane's emulator, guarded by its own mutex; each write signals the pane's `Changed()`). It must never stall: if nobody reads the PTY, the program in the pane blocks on write. It keeps draining even when `Output` fails, and it discards anything still read after `Done()`, so a torn-down pane never receives output.
   - **writer:** writes queued input to the master. `Term.Write` never blocks the caller.
@@ -299,7 +304,7 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
   - **Known limits, both about default colors, to be solved together in the terminal-colors item, after the `gomux new` item:**
     - `x/vt` answers OSC 10/11 queries with white on black, so apps pick dark-background colors even in a light terminal. Fix: the client reports the outer terminal's colors and the server sets them as the emulator's defaults.
     - Default colors an app *sets* with OSC 10/11 (theme scripts such as base16-shell) aren't in snapshots: unstyled cells go out as the default (`""`). Fix: send the pane's default colors in `proto.Screen`.
-- **Resize:** client SIGWINCH → `resize` message → server recomputes the layout → per pane, `pty.Setsize` (the kernel delivers SIGWINCH to the pane's foreground process group), then emulator resize. Both happen under the pane's lock, which the app's output also needs, so its redraw lands in an emulator that already has the new size; a resize the PTY refuses changes nothing (`Pane.Resize`). With several clients on one session, the most recently active client's size wins.
+- **Resize:** client SIGWINCH → `resize` message → server recomputes the layout → per pane, `pty.Setsize` (the kernel delivers SIGWINCH to the pane's foreground process group), then emulator resize. Both happen under the pane's lock, which the app's output also needs, so its redraw lands in an emulator that already has the new size; a resize the PTY refuses changes nothing (`Pane.Resize`). Until Phase 5, a session has one client: attaching takes it over (item 015), so the pane has that terminal's size. Phase 5 sets the policy for several clients (§11).
 - **Paste** (`Pane.Paste`): bracketed if the app turned that on, with ESC and C1 controls removed from the text so it can't close the bracket early and run the rest as typed input. Line breaks are sent as CR, which is what Enter sends, as real terminals and tmux do. A paste goes to the `Term` in one `Write`, so it is accepted or refused whole (never cut, never missing its closing bracket), and an empty write through the reply pipe first keeps it in order with keys. That write goes to the pipe itself: `x/vt` v0.1.1's `SendText` skips empty writes, and a paste then overtook keys typed just before it (item 011; `TestPasteKeepsOrderWithKeys`).
 - **Pane exit:** when the pane's *main* program exits, the pane closes, along with its window or session if it was the last one.
   - Its last output is drained for up to 200 ms. The pane doesn't wait for background jobs that still hold the PTY.
@@ -414,7 +419,7 @@ Implemented in item 003; `internal/proto/proto.go` is the reference.
   - `Key` also has `shifted` and `base` (item 012): the key with Shift and its US-layout key, from terminals that report alternate keys. They are optional, so protocol 1 is unchanged.
   - Error codes: `version_mismatch`, `unknown_type`, `bad_request` (malformed or invalid) and `failed` (valid, but couldn't be carried out).
 - **Attach, detach, kill and rename** (item 015, additions within protocol 1):
-  - `session.attach {name, cols, rows}` attaches the connection to a session (no name: the one used last) and replies `{name}`, as `session.new` does. Any other connection showing it is detached first.
+  - `session.attach {name, cols, rows}` attaches the connection to a session (no name: the one used last) and replies `{name}`, as `session.new` does. Any other connection showing it is detached first. A session being killed can't be attached, and attaching without a name skips it.
   - `session.new` gains `attach_existing`: attach to the session of that name if it exists, else create it (plain `gomux`). One request, so two at once give one session.
   - `session.kill {name}` replies once the session's programs are gone. `session.rename {name, to}` replies at once; names go through the same checks as `session.new`'s.
   - `session.detach {pane}` detaches every connection showing that pane's session (`gomux detach`, which finds the server through `$GOMUX`).
@@ -700,7 +705,7 @@ Resolve each one, then record the answer in the section it affects.
 
 1. Resolved in item 015: the prefix is one key, the backtick (§6.9).
 2. Resolved in item 009: the server exits when its last session ends, like tmux (§6.1).
-3. Size policy for multiple clients (assumed: latest active client wins) → §6.6.
+3. Size policy for multiple clients, with Phase 5's multiple clients (assumed: latest active client wins). Until then attaching takes a session over (item 015) → §6.6.
 4. External plugin ABI (Phase 8 spike) → §6.12.
 
 ## 12. Work items and briefs
