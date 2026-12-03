@@ -10,22 +10,22 @@ A pane behaves like your own terminal: it runs your shell, as you, with your env
 
 ## Status
 
-**Pre-alpha: a single pane works, and nothing is released yet.** The design and the full plan are in [CLAUDE.md](CLAUDE.md), and each change has its brief in [docs/briefs](docs/briefs).
+**Pre-alpha: sessions of one pane work, and you can leave them and come back. Nothing is released yet.** The design and the full plan are in [CLAUDE.md](CLAUDE.md), and each change has its brief in [docs/briefs](docs/briefs).
 
 ### Progress to v0.1.0
 
 The first release is for daily use.
 
 ```
-████████░░░░░░░░░░░░  41%   7 of 17 features
+███████████░░░░░░░░░  53%   9 of 17 features
 ```
 
 - [x] Server: starts on demand, private socket, versioned handshake, graceful shutdown
 - [x] `gomux new`: a session running your shell, shown in your terminal
 - [x] `gomux ls` and `gomux kill-server`
 - [x] Sessions keep running when you close the terminal
-- [ ] `gomux attach` and detaching (prefix, then `d`)
-- [ ] `gomux kill` and `gomux rename`
+- [x] `gomux attach` and detaching (`` ` `` then `d`)
+- [x] `gomux kill` and `gomux rename`
 - [x] Terminal emulation: 256 colors and truecolor, alternate screen, cursor, wide characters
 - [x] Any shell: sh, dash, bash, zsh, fish and nushell, tested in CI
 - [ ] Full-screen apps: vim, nvim, htop, lazygit and btop. nvim and btop pass automated checks; a check by hand in a real terminal is pending.
@@ -46,8 +46,8 @@ The first release is for daily use.
 | Prototype spike | `██████████` 100% | done |
 | 1. Foundation: protocol, socket, server | `██████████` 100% | done |
 | 2. Terminal engine: PTY, emulator, first client | `██████████` 100% | done: 6 of 6 |
-| 3. Sessions | `█████░░░░░` 50% | next: 5 of 10, with `attach`, `detach`, `kill`, `rename` and the detach key to go |
-| 4. Windows and panes, then **v0.1.0** | `░░░░░░░░░░` 0% | |
+| 3. Sessions | `██████████` 100% | done: 10 of 10 |
+| 4. Windows and panes, then **v0.1.0** | `░░░░░░░░░░` 0% | next, after the terminal-colors item |
 | 5. Terminal reliability: scrollback, copy mode | `░░░░░░░░░░` 0% | |
 | 6. Configuration and project workspaces | `░░░░░░░░░░` 0% | |
 | 7. Built-in plugins: git, system monitor, docker, tasks | `░░░░░░░░░░` 0% | |
@@ -62,13 +62,18 @@ From a clone:
 
 ```sh
 go install ./cmd/gomux
-gomux new            # or: gomux new api -c ~/code/api
+gomux                # the session "main", created if it's missing
+gomux new api -c ~/code/api
+gomux attach api     # or plain `gomux attach`: the session used last
+gomux ls
+gomux rename api web
+gomux kill web
 ```
 
-Type, paste and resize as usual. When the shell exits, gomux prints `[exited]` and gives your terminal back as it was.
+Type, paste and resize as usual. Press `` ` `` then `d` to detach: the session keeps running, and gomux gives your terminal back. Press `` ` `` twice to type a backtick. When the shell exits, gomux prints `[exited]`.
 
 Good to know:
-- **There's no way back to a session yet.** A session keeps running when you close its terminal, but reattaching comes with `attach`, after the client renderer item. Until then, `gomux kill-server` ends it.
+- **Closing the terminal doesn't end a session.** Its programs keep running, and `gomux attach` shows them again, screen intact. Attaching from a second terminal moves the session there.
 - **Stopping the server** (`gomux kill-server`, or its last session ending) hangs up every program in its panes, as closing a terminal window does. Programs started with `nohup` or `setsid` survive.
 - **On macOS 27,** quitting your terminal app with Cmd-Q may stop the gomux server and its sessions, as it does tmux's. If it does, allow your terminal app under System Settings → General → Login Items & Extensions → Background app activity.
 
