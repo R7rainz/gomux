@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -28,19 +27,25 @@ const (
 const frameInterval = time.Second / 60
 
 // session is a named shell. Until windows exist (Phase 4) it has one pane.
+// Every field but pane is owned by the event loop.
 type session struct {
 	name    string
 	created time.Time
 	pane    *term.Pane
-	clients map[*client]struct{} // attached; owned by the event loop
+	paneID  int                  // the pane's GOMUX_PANE
+	clients map[*client]struct{} // attached
+	used    int                  // the server's use count when it was created, attached to or detached from last
+	killers []waiter             // session.kill requests waiting for its end
 }
 
-// newSession starts a session from a session.new payload.
-func (s *server) newSession(payload json.RawMessage) (*session, *proto.Error) {
-	var req proto.SessionNew
-	if err := json.Unmarshal(payload, &req); err != nil {
-		return nil, &proto.Error{Code: proto.CodeBadRequest, Message: "session.new: " + err.Error()}
-	}
+// waiter is a request whose reply waits for something.
+type waiter struct {
+	cl    *client
+	reply proto.Message
+}
+
+// newSession starts a session from a session.new request.
+func (s *server) newSession(req proto.SessionNew) (*session, *proto.Error) {
 	if err := checkName(req.Name); err != nil {
 		return nil, &proto.Error{Code: proto.CodeBadRequest, Message: err.Error()}
 	}
@@ -67,7 +72,8 @@ func (s *server) newSession(payload json.RawMessage) (*session, *proto.Error) {
 	if err != nil {
 		return nil, &proto.Error{Code: proto.CodeFailed, Message: fmt.Sprintf("starting %s: %v", shell, err)}
 	}
-	se := &session{name: name, created: time.Now(), pane: p, clients: map[*client]struct{}{}}
+	s.uses++
+	se := &session{name: name, created: time.Now(), pane: p, paneID: s.lastPaneID, clients: map[*client]struct{}{}, used: s.uses}
 	s.sessions = append(s.sessions, se)
 	s.forwarders.Go(func() { s.forward(se) })
 	s.log.Info("session started", "session", name, "shell", shell, "pid", p.Pid())
@@ -120,6 +126,9 @@ func (s *server) end(se *session) {
 		s.detach(cl)
 		s.send(cl, outgoing{msg: proto.Message{Version: proto.Version, Type: proto.TypeSessionClosed}})
 	}
+	for _, w := range se.killers {
+		s.send(w.cl, outgoing{msg: w.reply})
+	}
 	if len(s.sessions) == 0 {
 		s.log.Info("the last session ended; shutting down")
 		s.stop()
@@ -139,6 +148,76 @@ func (s *server) find(name string) *session {
 		if se.name == name {
 			return se
 		}
+	}
+	return nil
+}
+
+// named finds a session, or explains that there is none by that name.
+func (s *server) named(name string) (*session, *proto.Error) {
+	if se := s.find(name); se != nil {
+		return se, nil
+	}
+	return nil, &proto.Error{Code: proto.CodeFailed, Message: fmt.Sprintf("no session named %q", name)}
+}
+
+// target is the session a request names, or without a name the one used
+// last, as tmux's attach picks it.
+func (s *server) target(name string) (*session, *proto.Error) {
+	if name != "" {
+		return s.named(name)
+	}
+	var last *session
+	for _, se := range s.sessions {
+		if last == nil || se.used > last.used {
+			last = se
+		}
+	}
+	if last == nil {
+		return nil, &proto.Error{Code: proto.CodeFailed, Message: "no sessions"}
+	}
+	return last, nil
+}
+
+// withPane is the session holding the pane with this ID, if any.
+func (s *server) withPane(id int) *session {
+	for _, se := range s.sessions {
+		if se.paneID == id {
+			return se
+		}
+	}
+	return nil
+}
+
+// kill ends se as kill-server would, and replies to w once its programs are
+// gone: end sends the reply. Term.Kill can take seconds, so it runs on its
+// own goroutine, never on the event loop (CLAUDE.md §6.3).
+func (s *server) kill(se *session, w waiter) {
+	if se.killers == nil {
+		s.log.Info("killing session", "session", se.name)
+		s.kills.Go(se.pane.Kill)
+	}
+	se.killers = append(se.killers, w)
+}
+
+// rename renames the session called name. The clients showing it learn the
+// new name when they detach.
+func (s *server) rename(name, to string) *proto.Error {
+	se, perr := s.named(name)
+	if perr != nil {
+		return perr
+	}
+	if to == "" {
+		return &proto.Error{Code: proto.CodeBadRequest, Message: "a session name can't be empty"}
+	}
+	if err := checkName(to); err != nil {
+		return &proto.Error{Code: proto.CodeBadRequest, Message: err.Error()}
+	}
+	if other := s.find(to); other != nil && other != se {
+		return &proto.Error{Code: proto.CodeFailed, Message: fmt.Sprintf("a session named %q already exists", to)}
+	}
+	if to != name {
+		s.log.Info("session renamed", "session", name, "to", to)
+		se.name = to
 	}
 	return nil
 }
