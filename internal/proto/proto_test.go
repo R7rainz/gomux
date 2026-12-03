@@ -191,7 +191,13 @@ func TestSessionWireFormat(t *testing.T) {
 	}{
 		{SessionNew{Dir: "/src", Cols: 80, Rows: 24, Env: []string{"A=1"}}, `{"dir":"/src","cols":80,"rows":24,"env":["A=1"]}`},
 		{SessionNew{Name: "api", Dir: "/src", Cols: 80, Rows: 24}, `{"name":"api","dir":"/src","cols":80,"rows":24,"env":null}`},
+		{SessionNew{Name: "main", Dir: "/src", Cols: 80, Rows: 24, AttachExisting: true}, `{"name":"main","dir":"/src","cols":80,"rows":24,"env":null,"attach_existing":true}`},
 		{SessionNewReply{Name: "0"}, `{"name":"0"}`},
+		{SessionAttach{Cols: 80, Rows: 24}, `{"cols":80,"rows":24}`},
+		{SessionAttach{Name: "api", Cols: 80, Rows: 24}, `{"name":"api","cols":80,"rows":24}`},
+		{SessionName{Name: "api"}, `{"name":"api"}`},
+		{SessionRename{Name: "api", To: "web"}, `{"name":"api","to":"web"}`},
+		{SessionDetach{Pane: 3}, `{"pane":3}`},
 		{SessionInfo{Name: "api", Created: time.Date(2026, 11, 26, 10, 32, 0, 0, time.UTC), Attached: 1}, `{"name":"api","created":"2026-11-26T10:32:00Z","attached":1}`},
 		{Key{Code: 'a', Text: "a"}, `{"code":97,"text":"a"}`},
 		{Key{Code: 0x110001, Mod: 5}, `{"code":1114113,"mod":5}`},
