@@ -205,8 +205,12 @@ func TestRefusesToNestInTheSameServer(t *testing.T) {
 		return string(out)
 	}
 	for _, cmd := range [][]string{{"new"}, {"attach", "api"}, {}} {
-		if out := run(e.path, cmd...); !strings.Contains(out, "nested with care") {
+		out := run(e.path, cmd...)
+		if !strings.Contains(out, "nested with care") {
 			t.Errorf("gomux %v inside a pane of the same server: %q", cmd, out)
+		}
+		if len(cmd) == 0 && !strings.Contains(out, "use gomux attach --force main") { // plain gomux has no flags
+			t.Errorf("plain gomux doesn't say how to get past the guard: %q", out)
 		}
 		past := []string{run("/another/server.sock", cmd...)}
 		if len(cmd) > 0 { // plain gomux has no flags

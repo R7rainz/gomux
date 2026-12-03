@@ -35,10 +35,10 @@ import (
 var version string
 
 // `gomux server` is deliberately missing: `gomux new` starts it (item 012).
-const usage = `usage: gomux [command]
+var usage = fmt.Sprintf(`usage: gomux [command]
 
 commands:
-  (none)                          show the session "main" here, creating it if it's missing
+  (none)                          show the session %q here, creating it if it's missing
   new [name] [-c dir] [--force]   create a session and show it here
   attach [name] [--force]         show a session here (default: the one used last)
   detach                          inside a pane: detach the terminal showing its session
@@ -49,8 +49,8 @@ commands:
   help                            print this
   --version                       print the version
 
-In a session, press ` + "`" + ` then d to detach, or ` + "`" + ` twice to type one.
-`
+In a session, press %[2]c then %[3]c to detach, or %[2]c twice to type one.
+`, config.DefaultSession, config.Prefix, config.KeyDetach)
 
 var (
 	// errUsage means the flag package has already explained the problem.
@@ -217,7 +217,7 @@ func here(cmd, path string, force bool) (*unix.Winsize, error) {
 	if g := os.Getenv("GOMUX"); !force && g != "" && filepath.Clean(g) == filepath.Clean(path) {
 		way := "use --force"
 		if cmd == "gomux" { // plain gomux has no flags
-			way = "use gomux new --force"
+			way = "use gomux attach --force " + config.DefaultSession
 		}
 		return nil, errors.New("this is a pane of the same server: sessions should be nested with care; unset GOMUX, or " + way)
 	}
