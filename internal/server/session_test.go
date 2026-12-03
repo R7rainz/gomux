@@ -3,9 +3,11 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -74,24 +76,41 @@ func (a *attached) read() {
 
 func (a *attached) request(typ string, payload any) proto.Message {
 	a.t.Helper()
+	r, err := a.try(typ, payload)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return r
+}
+
+// try is request for other goroutines than the test's: it returns what went
+// wrong instead of failing the test. The reply may still carry an error.
+func (a *attached) try(typ string, payload any) (proto.Message, error) {
 	a.lastID++
 	m := proto.Message{Version: proto.Version, Type: typ, RequestID: strconv.Itoa(a.lastID)}
 	if payload != nil {
 		m.Payload = mustJSON(payload)
 	}
 	if err := proto.Write(a.c, m); err != nil {
-		a.t.Fatal(err)
+		return proto.Message{}, err
 	}
 	select {
 	case r := <-a.replies:
 		if r.Type != typ || r.RequestID != m.RequestID {
-			a.t.Fatalf("reply %+v does not match request %+v", r, m)
+			return r, fmt.Errorf("reply %+v does not match request %+v", r, m)
 		}
-		return r
+		return r, nil
 	case <-time.After(10 * time.Second):
-		a.t.Fatalf("no reply to %s", typ)
-		return proto.Message{}
+		return proto.Message{}, fmt.Errorf("no reply to %s", typ)
 	}
+}
+
+// replyError is what went wrong with a request sent with try, if anything.
+func replyError(r proto.Message, err error) error {
+	if err == nil && r.Error != nil {
+		return r.Error
+	}
+	return err
 }
 
 func (a *attached) event(typ string, payload any) {
@@ -686,12 +705,16 @@ func TestNewCanAttachToAnExistingSession(t *testing.T) {
 
 	// Two at once give one session.
 	req.Name = "both"
-	var wg sync.WaitGroup
+	errs := make(chan error, 2)
 	for range 2 {
 		c := connect(t, r.path)
-		wg.Go(func() { attachedName(t, c.request(proto.TypeSessionNew, req)) })
+		go func() { errs <- replyError(c.try(proto.TypeSessionNew, req)) }()
 	}
-	wg.Wait()
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
 	if got := names(b.list()); !slices.Equal(got, []string{"main", "both"}) {
 		t.Fatalf("sessions %v, want [main both]", got)
 	}
@@ -766,20 +789,20 @@ func TestKillRepliesOnceTheProgramsAreGone(t *testing.T) {
 
 // A kill takes as long as the session's programs need, up to Term.Kill's
 // grace period, but never holds the server meanwhile. Every kill of the
-// session waiting at its end gets the reply.
+// session waiting at its end gets the reply, and nobody can attach to it.
 func TestKillHoldsOnlyItsCaller(t *testing.T) {
 	r := start(t)
+	attach(t, r.path, newReq(t, "other")) // so the server outlives the kill
 	a := attach(t, r.path, newReq(t, "stubborn"))
 	a.waitPrompt()
 	// Survives the hang-up, so Kill takes its 2 s grace, and says when it
 	// came: the shell runs the trap between two sleeps.
 	a.run(`trap 'echo GOT""HUP' HUP; echo LOO""PING; while :; do sleep 0.05; done`)
 	a.waitLine("LOOPING")
-	attach(t, r.path, newReq(t, "other")) // so the server outlives the kill
-	replies := make(chan *proto.Error, 2)
+	replies := make(chan error, 2)
 	for range 2 {
 		k := connect(t, r.path)
-		go func() { replies <- k.request(proto.TypeSessionKill, proto.SessionName{Name: "stubborn"}).Error }()
+		go func() { replies <- replyError(k.try(proto.TypeSessionKill, proto.SessionName{Name: "stubborn"})) }()
 	}
 	a.waitLine("GOTHUP")
 	c := connect(t, r.path)
@@ -790,6 +813,16 @@ func TestKillHoldsOnlyItsCaller(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("session.list took %v while a kill was under way", d)
 	}
+	existing := newReq(t, "stubborn")
+	existing.AttachExisting = true
+	for _, r := range []proto.Message{c.attachReq("stubborn"), c.request(proto.TypeSessionNew, existing)} {
+		if r.Error == nil || r.Error.Message != `session "stubborn" is being killed` {
+			t.Errorf("attaching to the session being killed: %+v", r.Error)
+		}
+	}
+	if name := attachedName(t, c.attachReq("")); name != "other" { // stubborn was used last, but is ending
+		t.Errorf("attach without a name chose %q, want other", name)
+	}
 	for range 2 {
 		if err := <-replies; err != nil {
 			t.Fatal(err)
@@ -798,6 +831,38 @@ func TestKillHoldsOnlyItsCaller(t *testing.T) {
 	if got := names(c.list()); !slices.Equal(got, []string{"other"}) {
 		t.Fatalf("sessions %v, want [other]", got)
 	}
+}
+
+// A kill waits for the pane's whole process group, not only its main
+// program: here a job in the group ignores the hang-up that ends the shell,
+// and lives until Term.Kill's SIGKILL.
+func TestKillWaitsForTheWholeProcessGroup(t *testing.T) {
+	r := start(t)
+	shell := filepath.Join(t.TempDir(), "straggler")
+	// Not interactive, so the job stays in the shell's process group.
+	script := "#!/bin/sh\n" +
+		"(trap '' HUP; echo STRAGGLING; while :; do sleep 0.05; done) &\n" +
+		"echo \"pid=$$\"\n" +
+		"while :; do sleep 0.05; done\n"
+	if err := os.WriteFile(shell, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	req := newReq(t, "a")
+	req.Env = shellEnv(t, "SHELL="+shell)
+	a := attach(t, r.path, req)
+	pid := shellPID(t, a)
+	a.waitLine("STRAGGLING")
+	attach(t, r.path, newReq(t, "b")) // so the server outlives the kill
+	k := connect(t, r.path)
+	if r := k.request(proto.TypeSessionKill, proto.SessionName{Name: "a"}); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	// SIGKILLed processes leave the group a moment later, once reaped; the
+	// straggler would stay for over a second if kill replied at the shell's
+	// end.
+	testutil.Eventually(t, 500*time.Millisecond, "the pane's process group to be gone", func() bool {
+		return errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH)
+	})
 }
 
 func TestKillingTheLastSessionStopsTheServer(t *testing.T) {
