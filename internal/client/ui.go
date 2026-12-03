@@ -36,7 +36,7 @@ type Ended struct {
 // String is what the caller prints between brackets once the terminal is
 // restored, as tmux does: "[exited]", or "[detached (from session main)]".
 func (e Ended) String() string {
-	if e.How == Detached {
+	if e.How == Detached && e.Session != "" {
 		return "detached (from session " + Printable(e.Session) + ")"
 	}
 	return e.How
@@ -122,6 +122,7 @@ func (c *Conn) Attach(in, out *os.File, env []string) (_ Ended, err error) {
 					c.send(proto.TypeInputKey, keyOf(ev))
 				}
 			case uv.PasteEvent:
+				prefixed = false // a paste cancels the prefix, and is pasted
 				c.send(proto.TypeInputPaste, proto.Paste{Text: ev.Content})
 			case uv.WindowSizeEvent:
 				c.send(proto.TypeClientResize, proto.Size{Cols: ev.Width, Rows: ev.Height})

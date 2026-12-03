@@ -341,6 +341,7 @@ func TestPrefixKey(t *testing.T) {
 		{"with Alt is typed", "\x1b[96;3u", []string{`input.key {"code":96,"mod":2}`}},
 		{"with Caps Lock is still the prefix", "\x1b[96;65ux", nil},
 		{"in a paste is pasted", "\x1b[200~a`b\x1b[201~", []string{`input.paste {"text":"a` + "`" + `b"}`}},
+		{"then a paste cancels it", "`\x1b[200~x\x1b[201~d", []string{`input.paste {"text":"x"}`, `input.key {"code":100,"text":"d"}`}},
 		{"not followed by d, d is typed", "a`" + "`d", []string{`input.key {"code":97,"text":"a"}`, backtick, `input.key {"code":100,"text":"d"}`}},
 	}
 	for _, tc := range cases {
@@ -376,6 +377,7 @@ func TestEndedMessages(t *testing.T) {
 		{Ended{How: Exited}, "exited"},
 		{Ended{How: ServerExited}, "server exited"},
 		{Ended{How: Detached, Session: "main"}, "detached (from session main)"},
+		{Ended{How: Detached}, "detached"}, // a server that didn't say which
 		{Ended{How: Detached, Session: "a\x1b[2Jb\u009b"}, "detached (from session a[2Jb)"},
 	}
 	for _, c := range cases {
