@@ -12,6 +12,7 @@ gomux is a local-first terminal multiplexer and session manager for developers, 
 
 - **Projects, not just sessions.** `gomux open .` brings up a project's panes and commands from a checked-in `.gomux.toml`, and reattaches if the project is already running.
 - **Good with zero config.** Mouse, truecolor, clipboard, a short escape delay and visible keybinding hints all work out of the box.
+- **Mouse and keyboard are equals** (the maintainer, 2026-12-03). Not everyone is fast on the keyboard, so moving between panes, splitting, resizing and switching all work with either.
 - **One searchable command palette** for every action, including plugin actions.
 - **Small, optional plugins for developers:** git, system monitor, docker, project tasks.
 
@@ -27,6 +28,7 @@ It works over SSH if installed on the remote host, but SSH use does not drive de
     - Legacy encoding only, with no kitty keyboard protocol (§6.7).
     - Ctrl on non-Latin layouts and Alt+Shift+digit: the `gomux new` item.
     - Without the kitty protocol, ESC followed at once by a character of several code points (Alt+👍🏽, or Escape just before an emoji) loses both. Ultraviolet's decoder clears the text when it marks a key as Alt, so it's an upstream limit (item 013).
+    - The backtick is the prefix (§6.7), so typing one takes two presses. On layouts where it's a dead key (German, US-International), the prefix itself takes two strokes, `` ` `` then Space, until the config file can change it (Phase 6).
   - **Scrollback and search:** gomux's own, in Phase 5.
   - **Mouse:** the windows-and-panes item.
   - **Images:** a non-goal (§5).
@@ -68,7 +70,10 @@ Phase 2 has started:
   - half the CPU and a sixth of the garbage per frame.
   - Memory barely moved: 14 MB with btop at 200×50, from 15–16 MB, because ultraviolet keeps three full cell grids.
 
-Next: a client renderer without cell grids, prototyped and measured before its brief (item 014's follow-up, chosen by the maintainer), then the sessions item (`attach`, `detach`, `kill`, `rename`, plain `gomux`), then the terminal-colors item (§6.6). If quitting the terminal app kills the server on macOS 27 (§6.1), a launchd item comes first.
+Phase 3 is done:
+- **Item 015** added `gomux attach`, `detach`, `kill`, `rename` and plain `gomux`, and the prefix key, the backtick: `` ` `` then `d` detaches. Closing the terminal or detaching leaves a session running, and attaching shows it again, screen intact. Attaching takes a session over from the terminal showing it.
+
+Next: the terminal-colors item (§6.6), then Phase 4. The maintainer chose features first on 2026-12-03, so the client renderer without cell grids (item 014's follow-up) is no longer planned. If quitting the terminal app kills the server on macOS 27 (§6.1), a launchd item comes first.
 
 ## 3. Commands
 
@@ -109,13 +114,14 @@ Keep a dev build away from an installed gomux: `GOMUX_SOCKET=/tmp/gomux-dev.sock
 ### CLI surface
 
 ```
-gomux                     attach to general.default_session, creating it if missing
+gomux                     attach to "main" (general.default_session from Phase 6), creating it if missing (item 015)
 gomux new [name] [-c dir] create a session and attach (item 012; --force skips the nesting guard)
-gomux ls                  list sessions (name, windows, attached clients, created)
-gomux attach <name>
-gomux detach              inside a pane: detach the clients of that pane's session (prefix+d is the usual way)
-gomux kill <name>         kill a session
+gomux ls                  list sessions (name, created, attached; windows once they exist)
+gomux attach [name]       attach, taking the session over from another terminal; no name: the one used last (item 015)
+gomux detach              inside a pane: detach the terminal showing that pane's session (` then d is the usual way)
+gomux kill <name>         kill a session; returns once its programs are gone
 gomux rename <old> <new>
+gomux help                print the usage
 gomux open [dir]          create or attach the project session for dir (default .)    [Phase 6]
 gomux reload              reload config                                               [Phase 6]
 gomux config check        validate config without starting anything
@@ -125,7 +131,7 @@ gomux server              hidden; runs the server (--foreground logs to stderr, 
 gomux --version           binary version + protocol version, e.g. "gomux v0.1.0 (protocol 1)"
 ```
 
-`attach` and `new` refuse to run inside a pane of the same server (`$GOMUX` names the socket they would use) unless `--force` is given, so nobody nests a session inside itself by accident. A pane of another server (another `GOMUX_SOCKET`) may run them; tmux checks the same thing through the terminal. Plain `gomux` comes with `attach`, in the sessions item.
+`gomux`, `attach` and `new` refuse to run inside a pane of the same server (`$GOMUX` names the socket they would use) unless `--force` is given, so nobody nests a session inside itself by accident. Plain `gomux` takes no flags; `gomux new --force` is the way past it. A pane of another server (another `GOMUX_SOCKET`) may run them; tmux checks the same thing through the terminal.
 
 ### Feature tiers
 
@@ -144,6 +150,7 @@ gomux --version           binary version + protocol version, e.g. "gomux v0.1.0 
 - Project workspaces: `.gomux.toml`, `gomux open`, a trust prompt, and a recent-projects list.
 - Built-in layouts: `even-horizontal`, `even-vertical`, `main-vertical` (main + secondary), `tiled`.
 - Command palette backed by a central command registry; a keybinding hint overlay (which-key style).
+- A help screen inside gomux with every key, mouse action and config option (wanted by the maintainer on 2026-12-03, with the which-key popup; Phase 4's brief proposes when).
 - Copy mode: select and search scrollback, copy to the system clipboard via OSC 52. OSC 52 from apps (an nvim yank) is passed through.
 - Multiple clients on one session.
 - Config reload, keybinding remapping, themes for gomux's own chrome.
@@ -173,7 +180,7 @@ gomux --version           binary version + protocol version, e.g. "gomux v0.1.0 
 
 - One binary. `gomux server` is the server; every other subcommand is a client.
 - **Autostart** (`client.DialOrStart`, item 012):
-  - **Which commands start a server:** only those that create a session (`gomux`, `new`, `open`). `ls`, `attach`, `kill` and `kill-server` print "no server running" instead.
+  - **Which commands start a server:** only those that create a session (`gomux`, `new`, `open`). `ls`, `attach`, `detach`, `kill`, `rename` and `kill-server` print "no server running" instead.
   - **How:** when nothing answers on the socket, the client re-execs itself (`os.Executable()`, never a `PATH` lookup) as `gomux server`. It runs with `SysProcAttr{Setsid: true}`, in `/` so it keeps no directory busy, with stdio on `/dev/null` and the client's environment. Go cannot fork, so re-exec is the way to daemonize.
   - **Waiting:** the client dials every 10 ms for up to 5 s. A goroutine waits on the server process, so a server that exits at start-up is reported at once and reaped. The error points to `server.log`, where a background server writes why it didn't start.
   - **Stale sockets:** the server removes them itself (`sock.Listen`).
@@ -226,7 +233,8 @@ Dependencies point one way: `client → proto, sock, config`; `server → proto,
 
 - **One event-loop goroutine** in the server owns every session, window, pane and layout. Client connections and panes talk to it over channels, and it never blocks on I/O or on a client. This replaces lock-per-struct designs.
   - Starting a pane's process (fork and exec, milliseconds) runs in the loop. `Kill`, which can take seconds, runs only at shutdown.
-  - **Shutdown order** (`kill-server`, SIGTERM, SIGINT, or the last session ending): close the listener, which removes the socket; kill every pane in parallel; close every client's outbox. Each connection then gets 1 s to send what is left before it closes, so when `kill-server` returns, every pane is gone.
+  - **Shutdown order** (`kill-server`, SIGTERM, SIGINT, or the last session ending): close the listener, which removes the socket; kill every pane in parallel, and wait for any `session.kill` still running; close every client's outbox. Each connection then gets 1 s to send what is left before it closes, so when `kill-server` returns, every pane is gone.
+  - **Killing one session** (`session.kill`, item 015): the loop starts the pane's `Kill` on a goroutine the server owns (`kills`, waited for at shutdown) and goes on serving. The caller's reply waits in the session (`killers`) and is sent by the session's normal end, once the pane is `Done`, so `gomux kill` returns when the programs are gone. A second kill of the same session waits for the same end.
 - **Each pane's `term.Term`** (item 006) owns three goroutines:
   - **reader:** continuously drains the PTY master into `Spec.Output` (the pane's emulator, guarded by its own mutex; each write signals the pane's `Changed()`). It must never stall: if nobody reads the PTY, the program in the pane blocks on write. It keeps draining even when `Output` fails, and it discards anything still read after `Done()`, so a torn-down pane never receives output.
   - **writer:** writes queued input to the master. `Term.Write` never blocks the caller.
@@ -318,9 +326,9 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
     - It runs in a `defer`, so a panic restores the terminal too.
     - The goroutine reading events recovers its own panics and hands them to `Attach`, which raises them once the terminal is back.
   - **How it ends:**
-    - Session end and server EOF arrive from that goroutine.
+    - Session end, a detach (`session.detached`) and server EOF arrive from that goroutine.
     - SIGTERM and SIGINT end the client the same way, printing `[terminated]`.
-  - Only then are `[exited]`, `[server exited]` or `[terminated]` printed, as in tmux.
+  - Only then are `[exited]`, `[detached (from session …)]`, `[server exited]` or `[terminated]` printed, as in tmux. Exited and detached exit with 0, the others with 1.
   - **A known upstream limit:** after `Stop`, ultraviolet's input goroutine stays in `read()` until one more byte arrives. The client exits right after, so it does no harm.
   - Unlike tmux, whose server owns the client's terminal, a server crash leaves the terminal restored.
   - `kill -9` on the client leaves it raw, as with any program.
@@ -346,7 +354,7 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
       - If the 1 s passes first, the client fixes the width method (`SetWidthMethod`), which stops ultraviolet from taking a late 2027 answer at all.
     - **Memory:** `gomux new` sets GOGC=50 and GOMAXPROCS=2 once it starts drawing, which saved 1–2 MB.
       - Measured in tmux at 200×50: 9 MB idle, 14 MB with btop (Bubble Tea: 9 MB and 15–16 MB).
-      - `shortcut: ultraviolet keeps three full grids of 112-byte cells (1.1 MB each at 200×50), most of the live heap; a renderer that diffs lines instead is the next item.`
+      - `shortcut: ultraviolet keeps three full grids of 112-byte cells (1.1 MB each at 200×50), most of the live heap; a renderer that diffs lines instead would save most of it, if client memory becomes a problem.`
   - **Width rules.** The client places every character by grapheme width, as `x/vt` does, so it lands in its pane column. Ultraviolet turns mode 2027 on where the terminal supports it (Ghostty does). On a terminal without it, a line holding "❤️" can be off by a column after it, since the terminal measures it narrower. tmux has the same limit.
   - A `proto.Run` carries text, not column positions, so the client must measure each grapheme with the same width rules as `x/vt` (ultraviolet's). For example, `x/vt` gives "❤️" (U+2764 + VS16) two columns where `wcwidth` gives one, and a mismatch shifts the rest of that line. If the two ever have to disagree, add start columns to runs (a protocol change).
 - **Input travels as events, not bytes** (decided by the prototype spike, item 002).
@@ -363,7 +371,12 @@ Until windows exist (Phase 4), a session holds its one pane directly; nothing re
       - characters of several code points (👍🏽, a flag, ❤️ from the emoji picker), which arrive as one key with the code `KeyExtended` and their text, and type that text (item 013).
     - `TestEveryKeyCombinationTypesSomething` checks every common key with every Shift/Ctrl/Alt combination, and `TestKeysTypeWhatXtermSends` pins the bytes.
   - **Mouse events** come with the windows-and-panes item, which first uses the mouse itself (focus, wheel). Forwarding them means capturing the mouse, which turns off the outer terminal's own text selection, so item 009's review moved them there.
-  - Pressing the prefix twice sends it through literally. Mouse events reach the app only if it enabled mouse mode; otherwise gomux uses them for focus and scrolling.
+  - **The prefix** is the backtick (`config.Prefix`, item 015). The client catches it before it would become an `input.key` event:
+    - after it, `d` sends `client.detach`, and a second backtick types one;
+    - any other key, Escape included, cancels and is dropped;
+    - lock keys (Caps Lock, Num Lock) don't change it; Alt or Ctrl with a backtick is an ordinary key;
+    - a paste arrives as one event and is never inspected, so pasted backticks reach the app.
+  - Mouse events reach the app only if it enabled mouse mode; otherwise gomux uses them for focus and scrolling.
   - **The ESC/alt disambiguation delay** is 10 ms (`config.EscapeDelay`, item 014) on terminals without the kitty keyboard protocol. With it (Ghostty, kitty, WezTerm, iTerm2, foot, recent Alacritty), Escape arrives unambiguously and there is no delay.
     - Measured through tmux, which lacks the protocol: Escape reaches the pane 20 ms after it is sent, a letter 9 ms. With Bubble Tea's fixed 50 ms, Escape took 60 ms.
     - tmux's default is 10 ms since 3.5 (before, 500 ms was a well-known vim annoyance).
@@ -395,11 +408,17 @@ Implemented in item 003; `internal/proto/proto.go` is the reference.
 - Input travels as events (§6.7): key events, paste text and mouse events, not raw bytes.
 - **Sessions and input** (item 009):
   - `session.new` is a request; afterwards the connection is attached to the new session.
-  - Events from server to client: `pane.screen` and `session.closed`. From client to server: `input.key`, `input.paste` and `client.resize`.
+  - Events from server to client: `pane.screen` and `session.closed` (and `session.detached` since item 015). From client to server: `input.key`, `input.paste` and `client.resize` (and `client.detach`).
   - Events carry no `request_id` and get no reply. Events the server can't use (unknown, undecodable, or from a connection that isn't attached) are ignored.
   - Keys carry ultraviolet's numeric key codes and modifier bits, shared by the client and `x/vt`. Ultraviolet numbers them with `iota`, so `TestKeyCodesArePinned` pins them: an upgrade that moves them is a protocol change.
   - `Key` also has `shifted` and `base` (item 012): the key with Shift and its US-layout key, from terminals that report alternate keys. They are optional, so protocol 1 is unchanged.
   - Error codes: `version_mismatch`, `unknown_type`, `bad_request` (malformed or invalid) and `failed` (valid, but couldn't be carried out).
+- **Attach, detach, kill and rename** (item 015, additions within protocol 1):
+  - `session.attach {name, cols, rows}` attaches the connection to a session (no name: the one used last) and replies `{name}`, as `session.new` does. Any other connection showing it is detached first.
+  - `session.new` gains `attach_existing`: attach to the session of that name if it exists, else create it (plain `gomux`). One request, so two at once give one session.
+  - `session.kill {name}` replies once the session's programs are gone. `session.rename {name, to}` replies at once; names go through the same checks as `session.new`'s.
+  - `session.detach {pane}` detaches every connection showing that pane's session (`gomux detach`, which finds the server through `$GOMUX`).
+  - Events: `session.detached {name}` (server → client, with the session's current name) and `client.detach` (client → server, no payload). Every detach goes through the server, so a client never closes while it still counts as attached.
 - `shortcut: screen updates are JSON too; if profiling shows encoding or bandwidth cost, add a binary frame type behind the same length prefix.`
 
 ### 6.9 Configuration (`internal/config`)
@@ -419,11 +438,16 @@ Implemented in item 003; `internal/proto/proto.go` is the reference.
 - **Invalid values** (wrong type, unknown key name, missing shell) are errors with file:line. At startup the command fails with that error. On reload the previous config stays active and the error is shown.
 - **Reload** applies keybindings, appearance and plugin settings. Running panes are not touched; a shell change applies only to new panes.
 
+**The file is plain TOML:** `[section]` headers and `key = value` lines, like Ghostty's file. No JSON or YAML (the maintainer, 2026-12-03). Every key binding can be changed there, and the docs live on the site.
+
 **Keybindings.**
 - Keybindings map **command IDs** (the same IDs the palette uses) to keys. Key syntax: `ctrl-space`, `alt-h`, `shift-tab`, `f5`, a single character.
-- The default prefix is `ctrl-space`. On macOS that key switches input sources when more than one is enabled, so the docs must show how to change it.
+- **The prefix is one key, the backtick** (the maintainer, 2026-12-03; item 015). The keys after it are Neovim-style. Pressing it twice types a backtick.
+  - It's unshifted on US and UK layouts, rare in commands, and every terminal sends it, over SSH and inside tmux too. GNU screen users have long used it.
+  - ⌘ was rejected: Terminal.app, iTerm2, tmux and SSH never pass it to programs, ⌘ with a letter belongs to the terminal app, and Linux desktops take Super.
+- Until config loading arrives, the prefix and the keys that exist are constants in `internal/config` (`Prefix`, `KeyDetach`).
 
-The spec's sample config, trimmed of options a multiplexer cannot honor. `font_size` is gone because the host terminal owns fonts. `theme` styles gomux's own chrome, not app colors.
+The spec's sample config, trimmed of options a multiplexer cannot honor. `font_size` is gone because the host terminal owns fonts. `theme` styles gomux's own chrome, not app colors. `[keybindings]` holds the keys approved on 2026-12-03, each typed after the prefix; their names are settled with config loading (one name per action, matching the palette's IDs if possible).
 
 ```toml
 [general]
@@ -439,13 +463,29 @@ pane_borders = true
 rounded_corners = true
 
 [keybindings]
-prefix = "ctrl-space"
-split_right = "|"
-split_down = "-"
-close_pane = "x"
-next_window = "l"
-previous_window = "h"
-command_palette = "p"
+prefix = "`"             # press it twice to type one
+pane_left = "h"          # h j k l: move between panes
+pane_down = "j"
+pane_up = "k"
+pane_right = "l"
+resize_left = "H"        # H J K L: move the pane's border
+resize_down = "J"
+resize_up = "K"
+resize_right = "L"
+split_right = "v"        # like :vsplit
+split_down = "s"         # like :split
+zoom = "z"
+close_pane = "q"
+new_window = "t"
+next_window = "n"
+previous_window = "p"    # 1 … 9 go to a window
+rename_window = "r"
+detach = "d"
+switch_session = "S"
+rename_session = "R"
+command_palette = ":"
+help = "?"
+scroll_mode = "["
 
 [plugins]
 enabled = ["git", "sysmon"]
@@ -539,7 +579,7 @@ type Plugin interface {
   - CI installs zsh and fish on ubuntu, and fish and nushell on macOS, and sets `GOMUX_REQUIRE_SHELLS` next to the install step, so nushell runs on macOS CI only.
 - **Non-functional targets** (measure, don't assume):
   - An idle server uses about 0% CPU: no timers fire when nothing changes and no client is attached.
-  - An attached client uses no CPU while nothing changes: it draws only when a screen arrives (item 014). Its memory is 9 MB idle and 14 MB with btop at 200×50. Under 10 MB is the next item's goal.
+  - An attached client uses no CPU while nothing changes: it draws only when a screen arrives (item 014). Its memory is 9 MB idle and 14 MB with btop at 200×50. Under 10 MB stays the goal (§6.7's shortcut).
   - Typing feels no slower than in the bare terminal.
   - `yes` or `cat` of a 100 MB file in one pane keeps the UI responsive and other panes unaffected, and memory stays bounded by the scrollback setting.
   - `kill -9` on a client never affects sessions. A dead server never leaves the user's terminal in raw mode.
@@ -577,11 +617,12 @@ This is the spec's phase order with four deliberate changes, marked ⚠. Each ph
      - Checked automatically by `TestAppsRunInsideNew` (nvim and btop, where installed) and the shell matrix.
      - Checked by hand by the maintainer in Ghostty.
    - ⚠ VT emulation moves here from the spec's Phase 5. Splits and reattach both need server-side screen state, so they cannot be built on raw byte forwarding. Phase 5 hardens the emulator.
-3. **Sessions.**
+3. **Sessions.** ✓ Done (items 012 and 015).
    - new (with server autostart), ls, attach, detach, kill, rename; multiple sessions; the detach keybinding; `GOMUX` environment variables; the nested-attach guard.
-   - Exit: close the terminal, reattach, and the process is still running with its screen intact.
+   - Exit, met: close the terminal, reattach, and the process is still running with its screen intact (`TestSessionOutlivesItsTerminal`).
 4. **Windows and panes.**
    - The layout package; split, close, navigate, resize, zoom; windows; status bar; mouse focus and scroll.
+   - The rest of the approved keys (§6.9), and the session keys `S` (switch) and `R` (rename), which need drawing over the pane. Its brief also proposes when the which-key popup and the help screen come (§5).
    - → **Release v0.1.0** (§10, the "day one" channels).
 5. **Terminal reliability.**
    - Scrollback and copy mode with OSC 52; multiple clients.
@@ -657,7 +698,7 @@ Target installs: `brew install`, `yay -S` / `paru -S` (AUR helpers that wrap pac
 
 Resolve each one, then record the answer in the section it affects.
 
-1. Default prefix key: `ctrl-space` (conflicts with macOS input switching and editor completion) or `ctrl-a`/`ctrl-b` → §6.9.
+1. Resolved in item 015: the prefix is one key, the backtick (§6.9).
 2. Resolved in item 009: the server exits when its last session ends, like tmux (§6.1).
 3. Size policy for multiple clients (assumed: latest active client wins) → §6.6.
 4. External plugin ABI (Phase 8 spike) → §6.12.
