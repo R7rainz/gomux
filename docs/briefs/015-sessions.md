@@ -1,6 +1,6 @@
 # 015 — Sessions: attach, detach, kill, rename
 
-Status: Approved
+Status: Done
 Phase: 3 (CLAUDE.md §9)
 Branch: `feat/015-sessions`. Feature work, so it gets a PR (CLAUDE.md §14); this brief is the PR's first commit.
 Issue: none
@@ -302,12 +302,12 @@ The site's pages follow in `gomux-frontend` once this merges (`handoff-config-do
 
 ## Done when
 
-- [ ] `gomux`, `attach`, `detach`, `kill` and `rename` work as described, and the backtick then `d` detaches
-- [ ] Phase 3's exit criterion passes as an end-to-end test
-- [ ] Item 012's end-to-end tests pass, apart from the usage check named in the test plan
-- [ ] CLAUDE.md updated (decision 8), and the README's checklist, progress and Phase 3 row
-- [ ] `go test -race ./...` and `govulncheck ./...` pass; `/security-review` and `/code-review` findings fixed or rejected with a reason here
-- [ ] CI green; merged with Rebase and merge
+- [x] `gomux`, `attach`, `detach`, `kill` and `rename` work as described, and the backtick then `d` detaches
+- [x] Phase 3's exit criterion passes as an end-to-end test (`TestSessionOutlivesItsTerminal`)
+- [x] Item 012's end-to-end tests pass, apart from the usage check named in the test plan
+- [x] CLAUDE.md updated (decision 8), and the README's checklist, progress and Phase 3 row
+- [x] `go test -race ./...` and `govulncheck ./...` pass; `/security-review` and `/code-review` findings fixed or rejected with a reason here
+- [x] CI green; merged with Rebase and merge
 
 ## Open questions
 
@@ -321,3 +321,46 @@ The site's pages follow in `gomux-frontend` once this merges (`handoff-config-do
 ## Notes after implementation
 
 Deviations from this brief, and why.
+
+**Small changes made while building it:**
+- **One payload type for a name.** `session.kill` and `session.detached` both carry `SessionName {name}`. The attach reply reuses `SessionNewReply {name}`, so `show` in `cmd/gomux` treats `new` and `attach` alike.
+- **`gomux detach` outside a pane** says "detach works inside a gomux pane: GOMUX and GOMUX_PANE aren't set". A `GOMUX_PANE` that isn't a number gets its own error.
+- **Plain `gomux` takes no flags,** so its nesting error suggests `gomux attach --force main` instead of `--force`.
+- **`gomux help`** (and `--help`, `-h`) prints the usage on stdout and exits 0.
+- **Test names.** `TestNewRefusesToNestInTheSameServer` became `TestRefusesToNestInTheSameServer`, since it now covers `attach` and plain `gomux` too. The end-to-end take-over test is `TestAttachFromASecondTerminalMovesTheSession`, so it doesn't share the server test's name. No other test disappeared: 133 tests before, 153 after.
+- **The race detector's exit sleep.** A `-race` binary that exits with 0 sleeps 1 s (`GORACE=atexit_sleep_ms`), which is why each successful CLI call in the `cmd/gomux` tests takes a second. Left as is: the sleep is there so races on other goroutines get reported.
+
+**Security review** (`/security-review`): no findings. Checked: the new requests arrive only after the peer-UID check, names pass `checkName` and are printed through `Printable`, `kill` keeps `Term.Kill`'s guards, `gomux detach` checks the server's UID like every client, and the prefix never inspects pastes or pane output.
+
+**Code review** (`/code-review high`), ten findings:
+
+| # | Finding | Outcome |
+|---|---|---|
+| 1 | `kill` replied once the shell ended, while `Term.Kill` could still be waiting up to 2 s for group members that ignore SIGHUP. | Fixed: the reply waits for both the session's end and `Kill`'s return, and the server stops with its last session only after every kill returned. `TestKillWaitsForTheWholeProcessGroup` (a job in the shell's group that ignores SIGHUP) failed before. |
+| 2 | On non-Latin layouts the prefix can't be reached: on Russian, the backtick key types ё. Suggested: match the key's base (US) code when the character isn't ASCII. | Rejected for now: ё is a letter, and matching it would swallow it, so typing ё would take two presses as the backtick does. Decision 1 already rejected matching by position, and Russian developers switch to the Latin layout for every shell command anyway. Recorded as a gap in CLAUDE.md §1, for the maintainer to decide when the config file can change the prefix (Phase 6). |
+| 3 | A paste after the prefix left it pending, so a later `d` detached. | Fixed: a paste cancels the prefix and is pasted. A new case in `TestPrefixKey` failed before. |
+| 4 | CLAUDE.md §6.3 still said `Kill` runs only at shutdown. | Fixed. |
+| 5 | CLAUDE.md §6.6 and §11 still described several clients sharing a session's size. | Fixed: one client per session until Phase 5, and §11's decision 3 waits for it. |
+| 6 | Two server tests called `t.Fatal` from goroutines. | Fixed: `attached.try` returns errors, and the test goroutine checks them. |
+| 7 | The usage text copied "main", the backtick and `d` instead of using `internal/config`. | Fixed: built from `config.DefaultSession`, `config.Prefix` and `config.KeyDetach`. |
+| 8 | Plain `gomux`'s nesting error suggested `gomux new --force`, which creates another session. | Fixed: it suggests `gomux attach --force main`, checked in `TestRefusesToNestInTheSameServer`. |
+| 9 | A `session.detached` without a name printed `[detached (from session )]`. | Fixed: it prints `[detached]`. A new case in `TestEndedMessages` failed before. |
+| 10 | A terminal could attach to a session being killed, and plain `gomux` could pick a dying `main`. | Fixed: attaching to it fails with "is being killed", and attaching without a name skips it. Checked in `TestKillHoldsOnlyItsCaller`, which failed before. |
+
+**Verification:**
+- `go test -race ./...`, also `-count=5` for `internal/server`, `internal/client` and `cmd/gomux`, and `-count=3` under CPU load (12 `yes` processes).
+- gofmt, `go vet` (also `GOOS=linux`), staticcheck v0.8.2, govulncheck v1.9.0: clean. Each commit built and passed its package's tests on its own.
+- Mutation checks, each failing its test:
+  - skipping the take-over;
+  - replying to `kill` at once;
+  - ignoring `session.detach`;
+  - dropping the prefix's `d`;
+  - not masking lock keys;
+  - treating "detached" as a failure in `cmd/gomux`.
+- **By hand, in a private tmux** (100–120 columns), with the user's nvim:
+  - `` ` `` twice typed one backtick into nvim;
+  - `` ` `` `d` printed `[detached (from session ed)]`;
+  - `gomux attach ed` in a 100×30 window showed the buffer, with nvim's status line redrawn at the new width;
+  - `gomux attach` from a second window took the session, and the first printed `[detached (from session ed)]`;
+  - `gomux kill ed` returned 0, and the attached window printed `[exited]`.
+- **Not done by hand:** the maintainer's check in Ghostty.
