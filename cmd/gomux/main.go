@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -34,13 +35,21 @@ import (
 var version string
 
 // `gomux server` is deliberately missing: `gomux new` starts it (item 012).
-const usage = `usage: gomux <command>
+const usage = `usage: gomux [command]
 
 commands:
+  (none)                          show the session "main" here, creating it if it's missing
   new [name] [-c dir] [--force]   create a session and show it here
+  attach [name] [--force]         show a session here (default: the one used last)
+  detach                          inside a pane: detach the terminal showing its session
   ls                              list sessions
+  kill <name>                     end a session and every program in it
+  rename <old> <new>              rename a session
   kill-server                     stop the server and every session
+  help                            print this
   --version                       print the version
+
+In a session, press ` + "`" + ` then d to detach, or ` + "`" + ` twice to type one.
 `
 
 var (
@@ -54,12 +63,16 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprint(stderr, usage)
-		return 2
+		args = []string{""} // plain gomux
 	}
 	commands := map[string]func(args []string, stdout io.Writer) error{
+		"":            cmdDefault,
 		"new":         cmdNew,
+		"attach":      cmdAttach,
+		"detach":      cmdDetach,
 		"ls":          cmdLs,
+		"kill":        cmdKill,
+		"rename":      cmdRename,
 		"kill-server": cmdKillServer,
 		"server":      cmdServer,
 	}
@@ -89,6 +102,32 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// cmdDefault is plain gomux: it shows the default session, creating it if
+// it's missing, and starts the server if none is running (CLAUDE.md §5).
+func cmdDefault(_ []string, stdout io.Writer) error {
+	path, _, err := config.SocketPath()
+	if err != nil {
+		return err
+	}
+	size, err := here("gomux", path, false)
+	if err != nil {
+		return err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	conn, err := dialOrStart(path)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return show(conn, stdout, proto.TypeSessionNew, proto.SessionNew{
+		Name: config.DefaultSession, Dir: cwd, Cols: int(size.Col), Rows: int(size.Row), Env: os.Environ(),
+		AttachExisting: true,
+	})
+}
+
 // cmdNew creates a session running the user's shell and shows it on this
 // terminal until the session ends, starting the server if none is running
 // (CLAUDE.md §5, §6.1).
@@ -96,27 +135,15 @@ func cmdNew(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("gomux new", flag.ContinueOnError)
 	dir := flags.String("c", "", "start the session in `dir` (default: the current directory)")
 	force := flags.Bool("force", false, "run even inside a pane of the same server")
-	if err := flags.Parse(args); err != nil {
-		return errUsage
-	}
-	var name string
-	if flags.NArg() > 0 { // gomux new api -c dir: flags may follow the name
-		name = flags.Arg(0)
-		if err := flags.Parse(flags.Args()[1:]); err != nil {
-			return errUsage
-		}
-		if flags.NArg() > 0 {
-			return errors.New("new takes at most one session name")
-		}
+	name, err := parseWithName(flags, args)
+	if err != nil {
+		return err
 	}
 	path, _, err := config.SocketPath()
 	if err != nil {
 		return err
 	}
-	if g := os.Getenv("GOMUX"); !*force && g != "" && filepath.Clean(g) == filepath.Clean(path) {
-		return errors.New("this is a pane of the same server: sessions should be nested with care; unset GOMUX, or use --force")
-	}
-	size, err := terminalSize()
+	size, err := here("new", path, *force)
 	if err != nil {
 		return err
 	}
@@ -129,22 +156,99 @@ func cmdNew(args []string, stdout io.Writer) error {
 	if cwd, err = filepath.Abs(cwd); err != nil {
 		return err
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	state, err := config.StateDir()
-	if err != nil {
-		return err
-	}
-	conn, err := client.DialOrStart(path, versionString(), exe, filepath.Join(state, "server.log"))
+	conn, err := dialOrStart(path)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.Request(proto.TypeSessionNew, proto.SessionNew{
+	return show(conn, stdout, proto.TypeSessionNew, proto.SessionNew{
 		Name: name, Dir: cwd, Cols: int(size.Col), Rows: int(size.Row), Env: os.Environ(),
-	}); err != nil {
+	})
+}
+
+// cmdAttach shows an existing session on this terminal, taking it over from
+// any other terminal showing it.
+func cmdAttach(args []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("gomux attach", flag.ContinueOnError)
+	force := flags.Bool("force", false, "run even inside a pane of the same server")
+	name, err := parseWithName(flags, args)
+	if err != nil {
+		return err
+	}
+	path, _, err := config.SocketPath()
+	if err != nil {
+		return err
+	}
+	size, err := here("attach", path, *force)
+	if err != nil {
+		return err
+	}
+	conn, err := client.Dial(path, versionString())
+	if err != nil {
+		return dialError(err, path)
+	}
+	defer conn.Close()
+	return show(conn, stdout, proto.TypeSessionAttach, proto.SessionAttach{Name: name, Cols: int(size.Col), Rows: int(size.Row)})
+}
+
+// parseWithName parses a command's flags and at most one session name, which
+// the flags may also follow: gomux new api -c dir.
+func parseWithName(flags *flag.FlagSet, args []string) (string, error) {
+	if err := flags.Parse(args); err != nil {
+		return "", errUsage
+	}
+	if flags.NArg() == 0 {
+		return "", nil
+	}
+	name := flags.Arg(0)
+	if err := flags.Parse(flags.Args()[1:]); err != nil {
+		return "", errUsage
+	}
+	if flags.NArg() > 0 {
+		return "", fmt.Errorf("%s takes at most one session name", flags.Name())
+	}
+	return name, nil
+}
+
+// here checks that this terminal can show a session: it isn't a pane of the
+// same server, unless force, and stdin and stdout are a terminal, whose size
+// it returns.
+func here(cmd, path string, force bool) (*unix.Winsize, error) {
+	if g := os.Getenv("GOMUX"); !force && g != "" && filepath.Clean(g) == filepath.Clean(path) {
+		way := "use --force"
+		if cmd == "gomux" { // plain gomux has no flags
+			way = "use gomux new --force"
+		}
+		return nil, errors.New("this is a pane of the same server: sessions should be nested with care; unset GOMUX, or " + way)
+	}
+	if _, err := unix.IoctlGetWinsize(int(os.Stdin.Fd()), unix.TIOCGWINSZ); err != nil {
+		return nil, fmt.Errorf("%s needs a terminal: stdin isn't one", cmd)
+	}
+	size, err := unix.IoctlGetWinsize(int(os.Stdout.Fd()), unix.TIOCGWINSZ)
+	if err != nil {
+		return nil, fmt.Errorf("%s needs a terminal: stdout isn't one", cmd)
+	}
+	return size, nil
+}
+
+// dialOrStart connects to the server, starting it if none is running.
+func dialOrStart(path string) (*client.Conn, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	state, err := config.StateDir()
+	if err != nil {
+		return nil, err
+	}
+	return client.DialOrStart(path, versionString(), exe, filepath.Join(state, "server.log"))
+}
+
+// show sends a request that attaches conn to a session (session.new or
+// session.attach), then shows the session on this terminal until it ends or
+// this terminal detaches.
+func show(conn *client.Conn, stdout io.Writer, typ string, req any) error {
+	if _, err := conn.Request(typ, req); err != nil {
 		return err
 	}
 	// From here this process only draws: collect each frame's garbage sooner,
@@ -162,30 +266,82 @@ func cmdNew(args []string, stdout io.Writer) error {
 	return nil
 }
 
-// terminalSize is the size of the terminal on stdin and stdout, which must
-// both be one.
-func terminalSize() (*unix.Winsize, error) {
-	if _, err := unix.IoctlGetWinsize(int(os.Stdin.Fd()), unix.TIOCGWINSZ); err != nil {
-		return nil, errors.New("new needs a terminal: stdin isn't one")
+// cmdDetach, run in a pane, detaches the terminal showing the pane's
+// session. It asks the server that owns the pane, which $GOMUX names, not
+// the one this shell would pick (brief 015, decision 7).
+func cmdDetach(args []string, _ io.Writer) error {
+	if len(args) > 0 {
+		return errors.New("detach takes no arguments")
 	}
-	size, err := unix.IoctlGetWinsize(int(os.Stdout.Fd()), unix.TIOCGWINSZ)
+	path, pane := os.Getenv("GOMUX"), os.Getenv("GOMUX_PANE")
+	if path == "" || pane == "" {
+		return errors.New("detach works inside a gomux pane: GOMUX and GOMUX_PANE aren't set")
+	}
+	id, err := strconv.Atoi(pane)
 	if err != nil {
-		return nil, errors.New("new needs a terminal: stdout isn't one")
+		return fmt.Errorf("GOMUX_PANE is %q, not a pane ID", pane)
 	}
-	return size, nil
+	conn, err := client.Dial(path, versionString())
+	if err != nil {
+		return dialError(err, path)
+	}
+	defer conn.Close()
+	_, err = conn.Request(proto.TypeSessionDetach, proto.SessionDetach{Pane: id})
+	return err
+}
+
+// cmdKill ends a session and returns once its programs are gone.
+func cmdKill(args []string, _ io.Writer) error {
+	if len(args) != 1 {
+		return errors.New("usage: gomux kill <name>")
+	}
+	conn, err := dialRunning()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.Request(proto.TypeSessionKill, proto.SessionName{Name: args[0]})
+	if errors.Is(err, io.EOF) {
+		// The server stopped meanwhile, and it closes connections only once
+		// every pane is gone (CLAUDE.md §6.3): the session is gone too.
+		return nil
+	}
+	return err
+}
+
+func cmdRename(args []string, _ io.Writer) error {
+	if len(args) != 2 {
+		return errors.New("usage: gomux rename <old> <new>")
+	}
+	conn, err := dialRunning()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.Request(proto.TypeSessionRename, proto.SessionRename{Name: args[0], To: args[1]})
+	return err
+}
+
+// dialRunning connects to the running server, never starting one.
+func dialRunning() (*client.Conn, error) {
+	path, _, err := config.SocketPath()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := client.Dial(path, versionString())
+	if err != nil {
+		return nil, dialError(err, path)
+	}
+	return conn, nil
 }
 
 func cmdLs(args []string, stdout io.Writer) error {
 	if len(args) > 0 {
 		return errors.New("ls takes no arguments")
 	}
-	path, _, err := config.SocketPath()
+	conn, err := dialRunning()
 	if err != nil {
 		return err
-	}
-	conn, err := client.Dial(path, versionString())
-	if err != nil {
-		return dialError(err, path)
 	}
 	defer conn.Close()
 	reply, err := conn.Request(proto.TypeSessionList, nil)

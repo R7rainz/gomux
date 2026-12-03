@@ -116,13 +116,16 @@ func ready(t *testing.T, p *term.Pane, marker string) {
 	waitFor(t, p, marker)
 }
 
+// ttySettings prints the outer terminal's settings, to compare before and
+// after gomux. The kernel sets pendin whenever a terminal goes back to line
+// mode, and clears it on the next read; the scripts don't read, so it's
+// ignored.
+const ttySettings = `stty -a | tr ' ;' '\n\n' | grep -v pendin`
+
 func TestNewShowsTheShellAndGivesTheTerminalBack(t *testing.T) {
 	e := setupNew(t)
-	// The kernel sets pendin whenever a terminal goes back to line mode, and
-	// clears it on the next read; the script doesn't read, so it's ignored.
-	settings := `stty -a | tr ' ;' '\n\n' | grep -v pendin`
-	p := e.outer(t, 80, 24, settings+` > tty.before; echo before-gomux; "$GOMUX_BIN" new; echo "rc=$?"; `+
-		settings+` > tty.after; cmp -s tty.before tty.after && echo tty-restored; exec sleep 100`)
+	p := e.outer(t, 80, 24, ttySettings+` > tty.before; echo before-gomux; "$GOMUX_BIN" new; echo "rc=$?"; `+
+		ttySettings+` > tty.after; cmp -s tty.before tty.after && echo tty-restored; exec sleep 100`)
 
 	ready(t, p, "ABCD") // autostarted the server, created the session, drew it, typed into it
 	if !e.socketExists() {
@@ -191,20 +194,28 @@ func TestNewReportsAServerThatCantStart(t *testing.T) {
 	}
 }
 
-func TestNewRefusesToNestInTheSameServer(t *testing.T) {
+// new, attach and plain gomux refuse to show a session inside a pane of the
+// same server, unless forced.
+func TestRefusesToNestInTheSameServer(t *testing.T) {
 	e := setup(t)
 	run := func(gomuxVar string, args ...string) string {
-		c := exec.Command(e.bin, append([]string{"new"}, args...)...)
+		c := exec.Command(e.bin, args...)
 		c.Env = append(withoutKey(os.Environ(), "GOMUX"), "GOMUX_SOCKET="+e.path, "GOMUX="+gomuxVar)
 		out, _ := c.CombinedOutput() // stdin and stdout aren't terminals
 		return string(out)
 	}
-	if out := run(e.path); !strings.Contains(out, "nested with care") {
-		t.Errorf("inside a pane of the same server: %q", out)
-	}
-	for _, out := range []string{run(e.path, "--force"), run("/another/server.sock")} {
-		if !strings.Contains(out, "needs a terminal") {
-			t.Errorf("past the guard, it should only lack a terminal: %q", out)
+	for _, cmd := range [][]string{{"new"}, {"attach", "api"}, {}} {
+		if out := run(e.path, cmd...); !strings.Contains(out, "nested with care") {
+			t.Errorf("gomux %v inside a pane of the same server: %q", cmd, out)
+		}
+		past := []string{run("/another/server.sock", cmd...)}
+		if len(cmd) > 0 { // plain gomux has no flags
+			past = append(past, run(e.path, append(cmd, "--force")...))
+		}
+		for _, out := range past {
+			if !strings.Contains(out, "needs a terminal") {
+				t.Errorf("gomux %v past the guard should only lack a terminal: %q", cmd, out)
+			}
 		}
 	}
 }
