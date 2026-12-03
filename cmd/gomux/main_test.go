@@ -125,8 +125,11 @@ func TestEndToEnd(t *testing.T) {
 	if _, stderr, code := e.gomux("kill-server"); code != 1 || !strings.Contains(stderr, "no server running") {
 		t.Fatalf("kill-server without a server: code %d, stderr %q", code, stderr)
 	}
-	if _, _, code := e.gomux(); code != 2 {
-		t.Fatalf("no command: code %d, want 2", code)
+	if _, stderr, code := e.gomux(); code != 1 || !strings.Contains(stderr, "gomux needs a terminal") {
+		t.Fatalf("plain gomux without a terminal: code %d, stderr %q", code, stderr)
+	}
+	if stdout, _, code := e.gomux("help"); code != 0 || !strings.HasPrefix(stdout, "usage: gomux") {
+		t.Fatalf("help: code %d, stdout %q", code, stdout)
 	}
 	if _, _, code := e.gomux("bogus"); code != 2 {
 		t.Fatalf("unknown command: code %d, want 2", code)
