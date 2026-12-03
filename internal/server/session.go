@@ -35,7 +35,9 @@ type session struct {
 	paneID  int                  // the pane's GOMUX_PANE
 	clients map[*client]struct{} // attached
 	used    int                  // the server's use count when it was created, attached to or detached from last
-	killers []waiter             // session.kill requests waiting for its end
+	killers []waiter             // session.kill requests waiting for its end; set while it is being killed
+	killed  bool                 // the kill's Term.Kill has returned
+	ended   bool                 // its pane is done, and it has left s.sessions
 }
 
 // waiter is a request whose reply waits for something.
@@ -120,16 +122,21 @@ func (s *server) tell(ch chan<- *session, se *session) bool {
 // end removes a session whose shell has exited, and tells its clients after
 // any screen still queued for them. The server stops with its last session.
 func (s *server) end(se *session) {
+	se.ended = true
 	s.sessions = slices.DeleteFunc(s.sessions, func(x *session) bool { return x == se })
 	s.log.Info("session ended", "session", se.name, "status", se.pane.ExitState().String())
 	for cl := range se.clients {
 		s.detach(cl)
 		s.send(cl, outgoing{msg: proto.Message{Version: proto.Version, Type: proto.TypeSessionClosed}})
 	}
-	for _, w := range se.killers {
-		s.send(w.cl, outgoing{msg: w.reply})
-	}
-	if len(s.sessions) == 0 {
+	s.replyKillers(se)
+	s.stopIfEmpty()
+}
+
+// stopIfEmpty stops the server once its last session has ended and every
+// kill has returned, so a kill's reply goes out before the server stops.
+func (s *server) stopIfEmpty() {
+	if len(s.sessions) == 0 && s.dying == 0 {
 		s.log.Info("the last session ended; shutting down")
 		s.stop()
 	}
@@ -160,15 +167,20 @@ func (s *server) named(name string) (*session, *proto.Error) {
 	return nil, &proto.Error{Code: proto.CodeFailed, Message: fmt.Sprintf("no session named %q", name)}
 }
 
-// target is the session a request names, or without a name the one used
-// last, as tmux's attach picks it.
+// target is the session to attach to: the one a request names, or without a
+// name the one used last, as tmux's attach picks it. A session being killed
+// is about to end, so it is never one.
 func (s *server) target(name string) (*session, *proto.Error) {
 	if name != "" {
-		return s.named(name)
+		se, perr := s.named(name)
+		if perr == nil && se.killers != nil {
+			return nil, &proto.Error{Code: proto.CodeFailed, Message: fmt.Sprintf("session %q is being killed", name)}
+		}
+		return se, perr
 	}
 	var last *session
 	for _, se := range s.sessions {
-		if last == nil || se.used > last.used {
+		if se.killers == nil && (last == nil || se.used > last.used) {
 			last = se
 		}
 	}
@@ -189,14 +201,38 @@ func (s *server) withPane(id int) *session {
 }
 
 // kill ends se as kill-server would, and replies to w once its programs are
-// gone: end sends the reply. Term.Kill can take seconds, so it runs on its
+// gone: once its pane is done and Term.Kill, which waits for the pane's whole
+// process group, has returned. Term.Kill can take seconds, so it runs on its
 // own goroutine, never on the event loop (CLAUDE.md §6.3).
 func (s *server) kill(se *session, w waiter) {
 	if se.killers == nil {
 		s.log.Info("killing session", "session", se.name)
-		s.kills.Go(se.pane.Kill)
+		s.dying++
+		s.kills.Go(func() {
+			se.pane.Kill()
+			s.tell(s.killed, se)
+		})
 	}
 	se.killers = append(se.killers, w)
+}
+
+// killDone runs on the event loop once a kill's Term.Kill has returned.
+func (s *server) killDone(se *session) {
+	se.killed = true
+	s.dying--
+	s.replyKillers(se)
+	s.stopIfEmpty()
+}
+
+// replyKillers answers se's kill requests once both its pane has ended and
+// its Term.Kill has returned, whichever comes last.
+func (s *server) replyKillers(se *session) {
+	if !se.ended || !se.killed {
+		return
+	}
+	for _, w := range se.killers {
+		s.send(w.cl, outgoing{msg: w.reply})
+	}
 }
 
 // rename renames the session called name. The clients showing it learn the

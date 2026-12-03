@@ -39,6 +39,7 @@ type server struct {
 	gone      chan *client
 	changed   chan *session
 	exited    chan *session
+	killed    chan *session // a session.kill's Term.Kill has returned
 
 	forwarders sync.WaitGroup // one per session (see forward)
 	kills      sync.WaitGroup // one per session.kill in progress (see kill)
@@ -48,6 +49,7 @@ type server struct {
 	sessions   []*session // in creation order
 	lastPaneID int
 	uses       int // counts attaches and detaches, to find the session used last
+	dying      int // sessions whose Term.Kill hasn't returned yet
 }
 
 type clientMsg struct {
@@ -75,6 +77,7 @@ func Serve(ctx context.Context, ln *net.UnixListener, version string, log *slog.
 		gone:      make(chan *client),
 		changed:   make(chan *session),
 		exited:    make(chan *session),
+		killed:    make(chan *session),
 		clients:   map[*client]struct{}{},
 	}
 	loopDone := make(chan struct{})
@@ -142,6 +145,8 @@ func (s *server) loop(ctx context.Context) {
 			}
 		case se := <-s.exited:
 			s.end(se)
+		case se := <-s.killed:
+			s.killDone(se)
 		}
 	}
 }
@@ -182,7 +187,12 @@ func (s *server) handle(cl *client, m proto.Message) {
 			reply.Error = badRequest(m.Type, err)
 			break
 		}
-		if se := s.find(req.Name); req.AttachExisting && req.Name != "" && se != nil {
+		if req.AttachExisting && req.Name != "" && s.find(req.Name) != nil {
+			se, perr := s.target(req.Name)
+			if perr != nil {
+				reply.Error = perr
+				break
+			}
 			s.attachTo(cl, se, req.Cols, req.Rows, reply)
 			return
 		}
