@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -116,8 +117,8 @@ func newTerminal(t *testing.T, answer time.Duration) *terminal {
 // attach runs Attach on the terminal and returns how it ended. If the test
 // ends first, it drops the connection and waits for Attach to return, which
 // it must before the terminal can close.
-func (tm *terminal) attach(t *testing.T, c *Conn) <-chan string {
-	ended := make(chan string, 1)
+func (tm *terminal) attach(t *testing.T, c *Conn) <-chan Ended {
+	ended := make(chan Ended, 1)
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
@@ -139,14 +140,14 @@ func (tm *terminal) waitFor(t *testing.T, s string) {
 	testutil.Eventually(t, 5*time.Second, "the terminal to get "+s, func() bool { return strings.Contains(tm.out.String(), s) })
 }
 
-func waitEnded(t *testing.T, ended <-chan string) string {
+func waitEnded(t *testing.T, ended <-chan Ended) Ended {
 	t.Helper()
 	select {
 	case e := <-ended:
 		return e
 	case <-time.After(10 * time.Second):
 		t.Fatal("Attach didn't return")
-		return ""
+		return Ended{}
 	}
 }
 
@@ -200,15 +201,18 @@ func TestAttachEndsAndRestoresTheTerminal(t *testing.T) {
 	cases := []struct {
 		name string
 		end  func(c *net.UnixConn) // after the screen is drawn
-		want string
+		want Ended
 	}{
 		{"the session closes", func(c *net.UnixConn) {
 			_ = proto.Write(c, proto.Message{Version: proto.Version, Type: proto.TypeSessionClosed})
-		}, Exited},
-		{"the server goes", func(c *net.UnixConn) { c.Close() }, ServerExited},
+		}, Ended{How: Exited}},
+		{"the server detaches it", func(c *net.UnixConn) {
+			_ = proto.Write(c, proto.Message{Version: proto.Version, Type: proto.TypeSessionDetached, Payload: []byte(`{"name":"api"}`)})
+		}, Ended{How: Detached, Session: "api"}},
+		{"the server goes", func(c *net.UnixConn) { c.Close() }, Ended{How: ServerExited}},
 		{"the client is told to stop", func(*net.UnixConn) {
 			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM) // Attach catches it
-		}, Terminated},
+		}, Ended{How: Terminated}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -223,7 +227,7 @@ func TestAttachEndsAndRestoresTheTerminal(t *testing.T) {
 			tm.waitFor(t, "hello")
 			close(drawnc)
 			if e := waitEnded(t, ended); e != tc.want {
-				t.Errorf("ended %q, want %q", e, tc.want)
+				t.Errorf("ended %+v, want %+v", e, tc.want)
 			}
 			out := tm.out.String()
 			if !strings.Contains(out, ansi.SetModeAltScreenSaveCursor) {
@@ -272,8 +276,8 @@ func TestAttachWaitsForTheTerminalsAnswers(t *testing.T) {
 		_ = proto.Write(c, proto.Message{Version: proto.Version, Type: proto.TypeSessionClosed})
 	})
 	tm := newTerminal(t, 300*time.Millisecond)
-	if e := waitEnded(t, tm.attach(t, c)); e != Exited {
-		t.Fatalf("ended %q, want %q", e, Exited)
+	if e := waitEnded(t, tm.attach(t, c)); e.How != Exited {
+		t.Fatalf("ended %+v, want %q", e, Exited)
 	}
 	time.Sleep(500 * time.Millisecond) // observation window: a late answer would be echoed in it
 	if out := tm.out.String(); strings.Contains(out, da1Answer[2:]) {
@@ -319,6 +323,66 @@ func TestAttachRestoresTheTerminalWhenItCantStart(t *testing.T) {
 	testutil.Eventually(t, 5*time.Second, "what was typed to be echoed", func() bool {
 		return strings.Contains(echo.String(), "echo-check")
 	})
+}
+
+// The prefix key is gomux's: the key after it is a command, or the prefix
+// again, typed once. Nothing else is held back, and pastes never are.
+func TestPrefixKey(t *testing.T) {
+	const backtick = `input.key {"code":96,"text":"` + "`" + `"}`
+	cases := []struct {
+		name  string
+		typed string // as the terminal sends it
+		want  []string
+	}{
+		{"pressed twice types it", "``", []string{backtick}},
+		{"then d detaches", "`d", []string{"client.detach "}},
+		{"then Escape cancels", "`\x1b[27u" + "a", []string{`input.key {"code":97,"text":"a"}`}}, // kitty's unambiguous Escape
+		{"then an unbound key cancels, untyped", "`x", nil},
+		{"with Alt is typed", "\x1b[96;3u", []string{`input.key {"code":96,"mod":2}`}},
+		{"with Caps Lock is still the prefix", "\x1b[96;65ux", nil},
+		{"in a paste is pasted", "\x1b[200~a`b\x1b[201~", []string{`input.paste {"text":"a` + "`" + `b"}`}},
+		{"not followed by d, d is typed", "a`" + "`d", []string{`input.key {"code":97,"text":"a"}`, backtick, `input.key {"code":100,"text":"d"}`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, got := attached(t, nil)
+			tm := newTerminal(t, 0)
+			tm.attach(t, c)
+			if m := next(t, got); m.Type != proto.TypeClientResize {
+				t.Fatalf("first message %s, want the size", m.Type)
+			}
+			// z marks the end: it is typed whatever came before.
+			if _, err := tm.ptmx.WriteString(tc.typed + "z"); err != nil {
+				t.Fatal(err)
+			}
+			var sent []string
+			for m := next(t, got); string(m.Payload) != `{"code":122,"text":"z"}`; m = next(t, got) {
+				sent = append(sent, m.Type+" "+string(m.Payload))
+			}
+			if !slices.Equal(sent, tc.want) {
+				t.Errorf("typed %q: sent %q, want %q", tc.typed, sent, tc.want)
+			}
+		})
+	}
+}
+
+// The message printed once the terminal is restored names the session the
+// terminal was detached from, without control characters.
+func TestEndedMessages(t *testing.T) {
+	cases := []struct {
+		e    Ended
+		want string
+	}{
+		{Ended{How: Exited}, "exited"},
+		{Ended{How: ServerExited}, "server exited"},
+		{Ended{How: Detached, Session: "main"}, "detached (from session main)"},
+		{Ended{How: Detached, Session: "a\x1b[2Jb\u009b"}, "detached (from session a[2Jb)"},
+	}
+	for _, c := range cases {
+		if got := c.e.String(); got != c.want {
+			t.Errorf("%+v: got %q, want %q", c.e, got, c.want)
+		}
+	}
 }
 
 // restore undoes exactly what was done to the terminal.

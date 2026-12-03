@@ -18,34 +18,51 @@ import (
 	"github.com/R7rainz/gomux/internal/proto"
 )
 
-// How an attached session ended. The caller prints it as "[exited]", like
-// tmux, once the terminal is restored.
+// How an attached session ended.
 const (
 	Exited       = "exited"        // the session's program exited
 	ServerExited = "server exited" // the connection to the server dropped
 	Terminated   = "terminated"    // the client was told to stop (SIGTERM, SIGINT)
+	Detached     = "detached"      // this terminal detached, or another took the session; it runs on
 )
+
+// Ended is how an attached session ended, with the session's name when it
+// was detached, as the server gave it.
+type Ended struct {
+	How     string
+	Session string
+}
+
+// String is what the caller prints between brackets once the terminal is
+// restored, as tmux does: "[exited]", or "[detached (from session main)]".
+func (e Ended) String() string {
+	if e.How == Detached {
+		return "detached (from session " + Printable(e.Session) + ")"
+	}
+	return e.How
+}
 
 // answerWait is how long Attach waits for the terminal to answer its
 // start-up queries before drawing anyway. Terminals answer at once; this only
 // covers one that never does.
 const answerWait = time.Second
 
-// What readEvents passes on besides screens.
-type (
-	ended   string // how the session ended
-	crashed struct {
-		v  any
-		at []byte
-	} // a panic, and its stack
-)
+// crashed is a panic in readEvents, and its stack.
+type crashed struct {
+	v  any
+	at []byte
+}
 
 // Attach shows the session this connection is attached to (after
 // session.new) on the terminal in and out, whose environment is env, and
 // sends it the user's keys, pastes and size, until the session ends, the
-// connection drops or the client is told to stop. The terminal is restored
-// before Attach returns how it ended, or before a panic goes on.
-func (c *Conn) Attach(in, out *os.File, env []string) (_ string, err error) {
+// terminal detaches, the connection drops or the client is told to stop.
+// The terminal is restored before Attach returns how it ended, or before a
+// panic goes on.
+//
+// The prefix key (config.Prefix) is gomux's own: the key after it is a
+// command, or, if it is the prefix again, typed.
+func (c *Conn) Attach(in, out *os.File, env []string) (_ Ended, err error) {
 	o := &output{File: out}
 	t := uv.NewTerminal(uv.NewConsole(in, o, env), &uv.Options{EventTimeout: config.EscapeDelay, LookupKeys: true})
 	stop := make(chan os.Signal, 1)
@@ -54,7 +71,7 @@ func (c *Conn) Attach(in, out *os.File, env []string) (_ string, err error) {
 	if err := t.Start(); err != nil {
 		o.muted.Store(true)
 		_ = t.Stop() // Start can fail after making the terminal raw
-		return "", err
+		return Ended{}, err
 	}
 	v := &view{scr: t.Screen()}
 	defer func() {
@@ -75,11 +92,12 @@ func (c *Conn) Attach(in, out *os.File, env []string) (_ string, err error) {
 	// its device attributes, which every terminal reports. Whether it can
 	// synchronize output (mode 2026) is asked on the way.
 	if _, err := t.Write([]byte(ansi.RequestModeSynchronizedOutput + ansi.RequestPrimaryDeviceAttributes)); err != nil {
-		return "", err
+		return Ended{}, err
 	}
 	late := time.After(answerWait)
 
-	events := make(chan any) // from the server: a proto.Screen, ended or crashed
+	prefixed := false        // the prefix was pressed: the next key says what to do
+	events := make(chan any) // from the server: a proto.Screen, Ended or crashed
 	done := make(chan struct{})
 	defer close(done)
 	go c.readEvents(events, done)
@@ -89,7 +107,20 @@ func (c *Conn) Attach(in, out *os.File, env []string) (_ string, err error) {
 		case ev := <-t.Events():
 			switch ev := ev.(type) {
 			case uv.KeyPressEvent:
-				c.send(proto.TypeInputKey, keyOf(ev))
+				switch {
+				case prefixed:
+					prefixed = false
+					switch {
+					case isKey(ev, config.Prefix): // pressed twice: typed once
+						c.send(proto.TypeInputKey, keyOf(ev))
+					case isKey(ev, config.KeyDetach): // the server confirms with session.detached
+						c.send(proto.TypeClientDetach, nil)
+					} // any other key, Escape included, cancels, and isn't typed
+				case isKey(ev, config.Prefix):
+					prefixed = true
+				default:
+					c.send(proto.TypeInputKey, keyOf(ev))
+				}
 			case uv.PasteEvent:
 				c.send(proto.TypeInputPaste, proto.Paste{Text: ev.Content})
 			case uv.WindowSizeEvent:
@@ -112,16 +143,16 @@ func (c *Conn) Attach(in, out *os.File, env []string) (_ string, err error) {
 			switch ev := ev.(type) {
 			case proto.Screen:
 				err = v.show(ev)
-			case ended:
-				return string(ev), nil
+			case Ended:
+				return ev, nil
 			case crashed:
 				panic(fmt.Sprintf("reading events: %v\n\n%s", ev.v, ev.at))
 			}
 		case <-stop:
-			return Terminated, nil
+			return Ended{How: Terminated}, nil
 		}
 		if err != nil {
-			return "", err
+			return Ended{}, err
 		}
 	}
 }
@@ -147,7 +178,7 @@ func (c *Conn) readEvents(events chan<- any, done <-chan struct{}) {
 	for {
 		m, err := proto.Read(c.c)
 		if err != nil {
-			send(ended(ServerExited))
+			send(Ended{How: ServerExited})
 			return
 		}
 		switch m.Type {
@@ -157,20 +188,36 @@ func (c *Conn) readEvents(events chan<- any, done <-chan struct{}) {
 				return
 			}
 		case proto.TypeSessionClosed:
-			send(ended(Exited))
+			send(Ended{How: Exited})
+			return
+		case proto.TypeSessionDetached:
+			var sn proto.SessionName
+			_ = json.Unmarshal(m.Payload, &sn) // without a name, the message just lacks it
+			send(Ended{How: Detached, Session: sn.Name})
 			return
 		}
 	}
 }
 
-// send writes an event (a message without a request ID). A failed write is
-// left to readEvents, which sees the connection drop.
+// send writes an event (a message without a request ID), with no payload if
+// payload is nil. A failed write is left to readEvents, which sees the
+// connection drop.
 func (c *Conn) send(typ string, payload any) {
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return
+	m := proto.Message{Version: proto.Version, Type: typ}
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		m.Payload = b
 	}
-	_ = proto.Write(c.c, proto.Message{Version: proto.Version, Type: typ, Payload: b})
+	_ = proto.Write(c.c, m)
+}
+
+// isKey reports whether k is the key r with no modifier but the lock keys,
+// which say nothing about what was meant: Alt+r is not r.
+func isKey(k uv.KeyPressEvent, r rune) bool {
+	return k.Code == r && k.Mod&^(uv.ModCapsLock|uv.ModNumLock|uv.ModScrollLock) == 0
 }
 
 // view is the user's terminal while attached: the pane's latest screen,

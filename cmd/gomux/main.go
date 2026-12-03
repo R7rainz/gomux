@@ -156,7 +156,7 @@ func cmdNew(args []string, stdout io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "[%s]\n", ended) // the terminal is restored by now
-	if ended != client.Exited {
+	if ended.How != client.Exited && ended.How != client.Detached {
 		return errFailed
 	}
 	return nil
