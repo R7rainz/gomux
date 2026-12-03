@@ -469,21 +469,21 @@ rounded_corners = true
 
 [keybindings]
 prefix = "`"             # press it twice to type one
-pane_left = "h"          # h j k l: move between panes
-pane_down = "j"
-pane_up = "k"
-pane_right = "l"
+focus_left = "h"         # h j k l: move between panes
+focus_down = "j"
+focus_up = "k"
+focus_right = "l"
 resize_left = "H"        # H J K L: move the pane's border
 resize_down = "J"
 resize_up = "K"
 resize_right = "L"
 split_right = "v"        # like :vsplit
 split_down = "s"         # like :split
-zoom = "z"
+zoom_pane = "z"
 close_pane = "q"
 new_window = "t"
 next_window = "n"
-previous_window = "p"    # 1 … 9 go to a window
+previous_window = "p"    # window_1 … window_9 = "1" … "9"
 rename_window = "r"
 detach = "d"
 switch_session = "S"
