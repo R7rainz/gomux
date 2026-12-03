@@ -65,22 +65,28 @@ type HelloReply struct {
 
 // Requests after the handshake.
 const (
-	TypeSessionList = "session.list" // reply payload: SessionList
-	TypeSessionNew  = "session.new"  // payload SessionNew, reply SessionNewReply; the connection is then attached
-	TypeServerKill  = "server.kill"  // empty reply, then the server shuts down
-	CodeUnknownType = "unknown_type"
-	CodeBadRequest  = "bad_request" // the request is malformed or invalid
-	CodeFailed      = "failed"      // a valid request that couldn't be carried out
+	TypeSessionList   = "session.list"   // reply payload: SessionList
+	TypeSessionNew    = "session.new"    // payload SessionNew, reply SessionNewReply; the connection is then attached
+	TypeSessionAttach = "session.attach" // payload SessionAttach, reply SessionNewReply; the connection is then attached
+	TypeSessionKill   = "session.kill"   // payload SessionName; empty reply once the session's programs are gone
+	TypeSessionRename = "session.rename" // payload SessionRename, empty reply
+	TypeSessionDetach = "session.detach" // payload SessionDetach, empty reply: detach the clients of a pane's session
+	TypeServerKill    = "server.kill"    // empty reply, then the server shuts down
+	CodeUnknownType   = "unknown_type"
+	CodeBadRequest    = "bad_request" // the request is malformed or invalid
+	CodeFailed        = "failed"      // a valid request that couldn't be carried out
 )
 
 // Events: messages without a request ID, which get no reply. An attached
-// client is one whose session.new succeeded (CLAUDE.md §6.8).
+// client is one whose session.new or session.attach succeeded (CLAUDE.md §6.8).
 const (
-	TypePaneScreen    = "pane.screen"    // server → attached client: Screen
-	TypeSessionClosed = "session.closed" // server → attached client: its session ended; no payload
-	TypeInputKey      = "input.key"      // attached client → server: Key
-	TypeInputPaste    = "input.paste"    // attached client → server: Paste
-	TypeClientResize  = "client.resize"  // attached client → server: Size
+	TypePaneScreen      = "pane.screen"      // server → attached client: Screen
+	TypeSessionClosed   = "session.closed"   // server → attached client: its session ended; no payload
+	TypeSessionDetached = "session.detached" // server → client: it is no longer attached; SessionName, the session's current name
+	TypeInputKey        = "input.key"        // attached client → server: Key
+	TypeInputPaste      = "input.paste"      // attached client → server: Paste
+	TypeClientResize    = "client.resize"    // attached client → server: Size
+	TypeClientDetach    = "client.detach"    // attached client → server: detach me; no payload
 )
 
 // SessionList is the payload of a session.list reply.
@@ -102,11 +108,41 @@ type SessionNew struct {
 	Cols int      `json:"cols"`
 	Rows int      `json:"rows"`
 	Env  []string `json:"env"` // the client's environment, for the session's shell
+	// AttachExisting attaches to the session named Name if it exists,
+	// rather than failing, as tmux's new-session -A does.
+	AttachExisting bool `json:"attach_existing,omitempty"`
 }
 
-// SessionNewReply is the payload of a successful session.new reply.
+// SessionNewReply is the payload of a successful session.new or
+// session.attach reply: the attached session's name.
 type SessionNewReply struct {
 	Name string `json:"name"`
+}
+
+// SessionAttach is the payload of a session.attach request. The session's
+// other clients are detached, and its pane takes this client's size.
+type SessionAttach struct {
+	Name string `json:"name,omitempty"` // empty: the most recently used session
+	Cols int    `json:"cols"`
+	Rows int    `json:"rows"`
+}
+
+// SessionName names a session: the payload of session.kill and of the
+// session.detached event.
+type SessionName struct {
+	Name string `json:"name"`
+}
+
+// SessionRename is the payload of a session.rename request.
+type SessionRename struct {
+	Name string `json:"name"`
+	To   string `json:"to"`
+}
+
+// SessionDetach is the payload of a session.detach request: a pane's ID, as
+// its GOMUX_PANE variable gives it.
+type SessionDetach struct {
+	Pane int `json:"pane"`
 }
 
 // Key is a key press. Code and Mod are ultraviolet's values (the key events
