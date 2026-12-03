@@ -89,6 +89,23 @@ func (s *server) queueScreen(cl *client, se *session) {
 	}
 }
 
+// attachTo answers reply with se's name and attaches cl to se, at cl's
+// size. Other clients showing se are detached: two terminals of different
+// sizes would fight over the pane's size (brief 015, decision 2).
+func (s *server) attachTo(cl *client, se *session, cols, rows int, reply proto.Message) {
+	for other := range se.clients {
+		if other != cl {
+			s.detachClient(other)
+		}
+	}
+	if err := se.pane.Resize(clampSize(cols, rows)); err != nil {
+		cl.log.Debug("resizing on attach failed", "err", err)
+	}
+	reply.Payload = mustJSON(proto.SessionNewReply{Name: se.name})
+	s.send(cl, outgoing{msg: reply})
+	s.attach(cl, se) // after the reply, so the first screen follows it
+}
+
 // attach makes cl receive se's screen and send it input.
 func (s *server) attach(cl *client, se *session) {
 	if _, ok := s.clients[cl]; !ok {
@@ -97,14 +114,30 @@ func (s *server) attach(cl *client, se *session) {
 	s.detach(cl)
 	cl.session = se
 	se.clients[cl] = struct{}{}
+	s.uses++
+	se.used = s.uses
 	// Always queue: a screen still waiting may be the previous session's.
 	cl.screenQueued.Store(true)
 	s.send(cl, outgoing{pane: se.pane})
 }
 
+// detachClient detaches cl and tells it so, with its session's current
+// name. Every detach goes this way: the prefix key, gomux detach, and
+// another client attaching (brief 015, decision 3).
+func (s *server) detachClient(cl *client) {
+	se := cl.session
+	if se == nil {
+		return
+	}
+	s.detach(cl)
+	s.send(cl, outgoing{msg: proto.Message{Version: proto.Version, Type: proto.TypeSessionDetached, Payload: mustJSON(proto.SessionName{Name: se.name})}})
+}
+
 func (s *server) detach(cl *client) {
 	if cl.session != nil {
 		delete(cl.session.clients, cl)
+		s.uses++
+		cl.session.used = s.uses
 		cl.session = nil
 	}
 }

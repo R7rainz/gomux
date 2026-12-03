@@ -41,11 +41,13 @@ type server struct {
 	exited    chan *session
 
 	forwarders sync.WaitGroup // one per session (see forward)
+	kills      sync.WaitGroup // one per session.kill in progress (see kill)
 
 	// Owned by the event loop.
 	clients    map[*client]struct{}
 	sessions   []*session // in creation order
 	lastPaneID int
+	uses       int // counts attaches and detaches, to find the session used last
 }
 
 type clientMsg struct {
@@ -156,6 +158,7 @@ func (s *server) shutdown() {
 	}
 	wg.Wait()
 	s.forwarders.Wait()
+	s.kills.Wait()
 	for cl := range s.clients {
 		close(cl.out)
 	}
@@ -174,15 +177,69 @@ func (s *server) handle(cl *client, m proto.Message) {
 	case proto.TypeSessionList:
 		reply.Payload = mustJSON(s.list())
 	case proto.TypeSessionNew:
-		se, perr := s.newSession(m.Payload)
+		var req proto.SessionNew
+		if err := json.Unmarshal(m.Payload, &req); err != nil {
+			reply.Error = badRequest(m.Type, err)
+			break
+		}
+		if se := s.find(req.Name); req.AttachExisting && req.Name != "" && se != nil {
+			s.attachTo(cl, se, req.Cols, req.Rows, reply)
+			return
+		}
+		se, perr := s.newSession(req)
 		if perr != nil {
 			reply.Error = perr
 			break
 		}
-		reply.Payload = mustJSON(proto.SessionNewReply{Name: se.name})
-		s.send(cl, outgoing{msg: reply})
-		s.attach(cl, se) // after the reply, so the first screen follows it
+		s.attachTo(cl, se, req.Cols, req.Rows, reply)
 		return
+	case proto.TypeSessionAttach:
+		var req proto.SessionAttach
+		if err := json.Unmarshal(m.Payload, &req); err != nil {
+			reply.Error = badRequest(m.Type, err)
+			break
+		}
+		se, perr := s.target(req.Name)
+		if perr != nil {
+			reply.Error = perr
+			break
+		}
+		s.attachTo(cl, se, req.Cols, req.Rows, reply)
+		return
+	case proto.TypeSessionKill:
+		var req proto.SessionName
+		if err := json.Unmarshal(m.Payload, &req); err != nil {
+			reply.Error = badRequest(m.Type, err)
+			break
+		}
+		se, perr := s.named(req.Name)
+		if perr != nil {
+			reply.Error = perr
+			break
+		}
+		s.kill(se, waiter{cl, reply}) // replies once the session's programs are gone
+		return
+	case proto.TypeSessionRename:
+		var req proto.SessionRename
+		if err := json.Unmarshal(m.Payload, &req); err != nil {
+			reply.Error = badRequest(m.Type, err)
+			break
+		}
+		reply.Error = s.rename(req.Name, req.To)
+	case proto.TypeSessionDetach:
+		var req proto.SessionDetach
+		if err := json.Unmarshal(m.Payload, &req); err != nil {
+			reply.Error = badRequest(m.Type, err)
+			break
+		}
+		se := s.withPane(req.Pane)
+		if se == nil {
+			reply.Error = &proto.Error{Code: proto.CodeFailed, Message: fmt.Sprintf("no pane %d", req.Pane)}
+			break
+		}
+		for c := range se.clients {
+			s.detachClient(c)
+		}
 	case proto.TypeServerKill:
 		s.send(cl, outgoing{msg: reply}) // sent before the connection closes
 		s.log.Info("shutting down at a client's request")
@@ -219,6 +276,8 @@ func (s *server) event(cl *client, m proto.Message) {
 		if err = json.Unmarshal(m.Payload, &sz); err == nil {
 			err = se.pane.Resize(clampSize(sz.Cols, sz.Rows))
 		}
+	case proto.TypeClientDetach:
+		s.detachClient(cl)
 	default:
 		err = errors.New("unknown event")
 	}
@@ -304,6 +363,10 @@ func (s *server) handshake(c *net.UnixConn, log *slog.Logger) bool {
 	}
 	reply.Payload = mustJSON(proto.HelloReply{ServerVersion: s.version})
 	return proto.Write(c, reply) == nil
+}
+
+func badRequest(typ string, err error) *proto.Error {
+	return &proto.Error{Code: proto.CodeBadRequest, Message: typ + ": " + err.Error()}
 }
 
 // mustJSON marshals protocol payload structs, which cannot fail to encode.

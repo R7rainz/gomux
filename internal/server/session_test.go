@@ -27,10 +27,11 @@ type attached struct {
 	replies chan proto.Message
 	closed  chan struct{} // the server closed the connection
 
-	mu      sync.Mutex
-	screen  proto.Screen
-	screens int      // screens received
-	events  []string // other events' types
+	mu       sync.Mutex
+	screen   proto.Screen
+	screens  int      // screens received
+	events   []string // other events' types
+	detached []string // the names session.detached events carried
 }
 
 // connect dials the server and says hello.
@@ -60,8 +61,12 @@ func (a *attached) read() {
 				a.mu.Unlock()
 			}
 		default:
+			var sn proto.SessionName
 			a.mu.Lock()
 			a.events = append(a.events, m.Type)
+			if m.Type == proto.TypeSessionDetached && json.Unmarshal(m.Payload, &sn) == nil {
+				a.detached = append(a.detached, sn.Name)
+			}
 			a.mu.Unlock()
 		}
 	}
@@ -129,6 +134,31 @@ func (a *attached) waitEvent(typ string) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		return slices.Contains(a.events, typ)
+	})
+}
+
+// detachNow detaches a, as the prefix key does, and waits for the server to
+// confirm it with name.
+func (a *attached) detachNow(name string) {
+	a.t.Helper()
+	a.mu.Lock()
+	n := len(a.detached)
+	a.mu.Unlock()
+	a.event(proto.TypeClientDetach, nil)
+	testutil.Eventually(a.t, 10*time.Second, "detached from "+name, func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.detached) > n && a.detached[n] == name
+	})
+}
+
+// waitDetached waits for a session.detached event naming name.
+func (a *attached) waitDetached(name string) {
+	a.t.Helper()
+	testutil.Eventually(a.t, 10*time.Second, "detached from "+name, func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return slices.Contains(a.detached, name)
 	})
 }
 
@@ -512,4 +542,317 @@ func TestPaneEnvDropsOuterTerminalIdentity(t *testing.T) {
 			t.Errorf("%s was dropped", keep)
 		}
 	}
+}
+
+// attachReq attaches a to a session by name (empty: the one used last), at
+// 80x24, and returns the reply.
+func (a *attached) attachReq(name string) proto.Message {
+	a.t.Helper()
+	return a.request(proto.TypeSessionAttach, proto.SessionAttach{Name: name, Cols: 80, Rows: 24})
+}
+
+// attachedName is the session name in a successful attach or new reply.
+func attachedName(t *testing.T, r proto.Message) string {
+	t.Helper()
+	var reply proto.SessionNewReply
+	if r.Error != nil || json.Unmarshal(r.Payload, &reply) != nil {
+		t.Fatalf("attach reply %+v", r)
+	}
+	return reply.Name
+}
+
+// A session lives on after its terminal goes, and attaching shows it as it
+// is now and takes the new terminal's input.
+func TestAttachShowsTheSessionAsItIs(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "api"))
+	a.waitPrompt()
+	a.run(`echo MAR""KER`)
+	a.waitLine("MARKER")
+	a.c.Close()
+	b := connect(t, r.path)
+	if name := attachedName(t, b.attachReq("api")); name != "api" {
+		t.Fatalf("attached to %q, want api", name)
+	}
+	b.waitLine("MARKER")
+	b.run(`echo AB""CD`)
+	b.waitLine("ABCD")
+}
+
+func TestAttachResizesThePane(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "api")) // 80x24
+	a.waitPrompt()
+	b := connect(t, r.path)
+	attachedName(t, b.request(proto.TypeSessionAttach, proto.SessionAttach{Name: "api", Cols: 100, Rows: 30}))
+	b.run("stty size")
+	b.waitLine("30 100")
+}
+
+// Attaching moves the session to the new terminal: the one showing it before
+// is told it was detached, and gets no more screens or say (brief 015,
+// decision 2).
+func TestAttachTakesTheSessionOver(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "api"))
+	a.waitPrompt()
+	b := connect(t, r.path)
+	attachedName(t, b.attachReq("api"))
+	a.waitDetached("api")
+	if l := b.list(); len(l) != 1 || l[0].Attached != 1 {
+		t.Fatalf("sessions %+v, want api with one client", l)
+	}
+	a.run(`echo FROM""A`)
+	b.run(`echo FROM""B`)
+	b.waitLine("FROMB")
+	// An observation window (CLAUDE.md §15): A's keys, sent before B's,
+	// would have been echoed by now.
+	time.Sleep(200 * time.Millisecond)
+	if strings.Contains(b.text(), "FROMA") {
+		t.Error("a detached client's keys reached the session")
+	}
+	a.mu.Lock()
+	aScreen := testutil.ScreenText(a.screen)
+	a.mu.Unlock()
+	if strings.Contains(aScreen, "FROMB") {
+		t.Error("a detached client still gets screens")
+	}
+}
+
+// Without a name, attach picks the session used last: created, attached to
+// or detached from most recently, as tmux does.
+func TestAttachWithoutANamePicksTheLastUsed(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "a"))
+	attach(t, r.path, newReq(t, "b"))
+	c := connect(t, r.path)
+	steps := []struct {
+		before func() // something that uses a session
+		want   string
+	}{
+		{func() {}, "b"}, // created last
+		{func() { a.detachNow("a") }, "a"},
+		{func() { attachedName(t, c.attachReq("b")); c.detachNow("b") }, "b"},
+	}
+	for _, st := range steps {
+		st.before()
+		if got := attachedName(t, c.attachReq("")); got != st.want {
+			t.Fatalf("attached to %q, want %q", got, st.want)
+		}
+		c.detachNow(st.want) // which uses it last again
+	}
+}
+
+func TestAttachErrors(t *testing.T) {
+	r := start(t)
+	a := connect(t, r.path)
+	cases := []struct {
+		name    string
+		payload any
+		code    string
+		msg     string
+	}{
+		{"no sessions yet", proto.SessionAttach{}, proto.CodeFailed, "no sessions"},
+		{"an unknown name", proto.SessionAttach{Name: "nope"}, proto.CodeFailed, `no session named "nope"`},
+		{"a bad payload", "not an object", proto.CodeBadRequest, "session.attach: "},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := a.request(proto.TypeSessionAttach, c.payload)
+			if r.Error == nil || r.Error.Code != c.code || !strings.Contains(r.Error.Message, c.msg) {
+				t.Fatalf("got %+v, want %s containing %q", r.Error, c.code, c.msg)
+			}
+		})
+	}
+}
+
+// session.new with attach_existing is plain gomux: it attaches to the
+// session if it exists and creates it otherwise, atomically (brief 015,
+// decision 6).
+func TestNewCanAttachToAnExistingSession(t *testing.T) {
+	r := start(t)
+	req := newReq(t, "main")
+	req.AttachExisting = true
+	a := attach(t, r.path, req)
+	a.waitPrompt()
+	a.run(`echo MAR""KER`)
+	a.waitLine("MARKER")
+	b := connect(t, r.path)
+	if name := attachedName(t, b.request(proto.TypeSessionNew, req)); name != "main" {
+		t.Fatalf("attached to %q, want main", name)
+	}
+	b.waitLine("MARKER")
+	a.waitDetached("main")
+
+	// Two at once give one session.
+	req.Name = "both"
+	var wg sync.WaitGroup
+	for range 2 {
+		c := connect(t, r.path)
+		wg.Go(func() { attachedName(t, c.request(proto.TypeSessionNew, req)) })
+	}
+	wg.Wait()
+	if got := names(b.list()); !slices.Equal(got, []string{"main", "both"}) {
+		t.Fatalf("sessions %v, want [main both]", got)
+	}
+}
+
+// Detaching leaves the session running and unattached.
+func TestDetachKeepsTheSession(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "api"))
+	a.waitPrompt()
+	a.detachNow("api")
+	b := connect(t, r.path)
+	if l := b.list(); len(l) != 1 || l[0].Attached != 0 {
+		t.Fatalf("sessions %+v, want api unattached", l)
+	}
+	attachedName(t, b.attachReq("api"))
+	b.run(`echo AB""CD`)
+	b.waitLine("ABCD")
+}
+
+// gomux detach, run in a pane, detaches the terminal showing that pane's
+// session.
+func TestDetachByPane(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "api"))
+	a.waitPrompt()
+	a.run(`echo "pane=$GOMUX_PANE"`)
+	var pane int
+	testutil.Eventually(t, 10*time.Second, "the pane's ID", func() bool {
+		m := regexp.MustCompile(`(?m)^pane=(\d+)$`).FindStringSubmatch(a.text())
+		if m != nil {
+			pane, _ = strconv.Atoi(m[1])
+		}
+		return pane > 0
+	})
+	b := connect(t, r.path)
+	if r := b.request(proto.TypeSessionDetach, proto.SessionDetach{Pane: pane}); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	a.waitDetached("api")
+	if r := b.request(proto.TypeSessionDetach, proto.SessionDetach{Pane: 999}); r.Error == nil || r.Error.Message != "no pane 999" {
+		t.Fatalf("detaching an unknown pane: %+v", r.Error)
+	}
+}
+
+// kill replies only once the session's programs are gone, like
+// kill-server, and leaves other sessions alone.
+func TestKillRepliesOnceTheProgramsAreGone(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "a"))
+	a.waitPrompt()
+	a.run(`echo "pid=$$"`)
+	pid := shellPID(t, a)
+	b := attach(t, r.path, newReq(t, "b"))
+	k := connect(t, r.path)
+	if r := k.request(proto.TypeSessionKill, proto.SessionName{Name: "a"}); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("process group %d still exists after kill replied: %v", pid, err)
+	}
+	a.waitEvent(proto.TypeSessionClosed)
+	if got := names(k.list()); !slices.Equal(got, []string{"b"}) {
+		t.Fatalf("sessions %v, want [b]", got)
+	}
+	b.run(`echo AB""CD`)
+	b.waitLine("ABCD")
+	if r := k.request(proto.TypeSessionKill, proto.SessionName{Name: "a"}); r.Error == nil || r.Error.Message != `no session named "a"` {
+		t.Fatalf("killing it again: %+v", r.Error)
+	}
+}
+
+// A kill takes as long as the session's programs need, up to Term.Kill's
+// grace period, but never holds the server meanwhile. Every kill of the
+// session waiting at its end gets the reply.
+func TestKillHoldsOnlyItsCaller(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "stubborn"))
+	a.waitPrompt()
+	// Survives the hang-up, so Kill takes its 2 s grace, and says when it
+	// came: the shell runs the trap between two sleeps.
+	a.run(`trap 'echo GOT""HUP' HUP; echo LOO""PING; while :; do sleep 0.05; done`)
+	a.waitLine("LOOPING")
+	attach(t, r.path, newReq(t, "other")) // so the server outlives the kill
+	replies := make(chan *proto.Error, 2)
+	for range 2 {
+		k := connect(t, r.path)
+		go func() { replies <- k.request(proto.TypeSessionKill, proto.SessionName{Name: "stubborn"}).Error }()
+	}
+	a.waitLine("GOTHUP")
+	c := connect(t, r.path)
+	start := time.Now()
+	if l := c.list(); len(l) != 2 {
+		t.Fatalf("sessions %+v while the kill is under way, want both", l)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("session.list took %v while a kill was under way", d)
+	}
+	for range 2 {
+		if err := <-replies; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := names(c.list()); !slices.Equal(got, []string{"other"}) {
+		t.Fatalf("sessions %v, want [other]", got)
+	}
+}
+
+func TestKillingTheLastSessionStopsTheServer(t *testing.T) {
+	r := start(t)
+	attach(t, r.path, newReq(t, "only"))
+	k := connect(t, r.path)
+	if r := k.request(proto.TypeSessionKill, proto.SessionName{Name: "only"}); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	select {
+	case err := <-r.done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.done <- nil // for the cleanup's receive
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server didn't stop after its last session was killed")
+	}
+	gone(t, r.path)
+}
+
+func TestRename(t *testing.T) {
+	r := start(t)
+	a := attach(t, r.path, newReq(t, "api"))
+	attach(t, r.path, newReq(t, "db"))
+	b := connect(t, r.path)
+	cases := []struct {
+		name, from, to, code, msg string
+	}{
+		{"an unknown session", "nope", "x", proto.CodeFailed, `no session named "nope"`},
+		{"a name in use", "api", "db", proto.CodeFailed, `a session named "db" already exists`},
+		{"an empty name", "api", "", proto.CodeBadRequest, "can't be empty"},
+		{"a control character", "api", "a\x1b[2Jb", proto.CodeBadRequest, "control characters"},
+		{"a name too long", "api", strings.Repeat("x", maxNameLen+1), proto.CodeBadRequest, "at most"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := b.request(proto.TypeSessionRename, proto.SessionRename{Name: c.from, To: c.to})
+			if r.Error == nil || r.Error.Code != c.code || !strings.Contains(r.Error.Message, c.msg) {
+				t.Fatalf("got %+v, want %s containing %q", r.Error, c.code, c.msg)
+			}
+		})
+	}
+	for _, to := range []string{"api", "web"} { // the same name is allowed and changes nothing
+		if r := b.request(proto.TypeSessionRename, proto.SessionRename{Name: "api", To: to}); r.Error != nil {
+			t.Fatalf("renaming api to %s: %v", to, r.Error)
+		}
+	}
+	if got := names(b.list()); !slices.Equal(got, []string{"web", "db"}) {
+		t.Fatalf("sessions %v, want [web db]", got)
+	}
+	// The terminal showing it learns the new name when it detaches.
+	a.detachNow("web")
+	if r := b.attachReq("api"); r.Error == nil {
+		t.Fatal("the old name still attaches")
+	}
+	attachedName(t, b.attachReq("web"))
 }
